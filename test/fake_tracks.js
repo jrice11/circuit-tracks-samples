@@ -15,6 +15,10 @@ class FakeTracks {
     this.dropAckAt = null;           // send no acknowledgement for the Nth upload message
     this.corruptStore = false;       // keep different bytes than were sent
     this.uploadMsgs = 0;
+    this.prepared = [];              // keys the host sent a 03 0D prepare message for
+    this.packs = new Map([[8, "07_New Order"], [24, "23_New Order"]]);   // pack id -> name, as listed by 03 0B 02
+    this.refuseDeleteOf = null;      // a key (as in keyOf) whose delete is acknowledged but does nothing
+    this.staleCounts = false;        // report the pack contents as they were before the last delete (a pack that did not empty)
   }
 
   drain() { this.queue = []; }
@@ -40,9 +44,16 @@ class FakeTracks {
     if (!this.inExchange) return;                            // the real Tracks ignores these outside Exchange Mode
     if (t === 0x0B && body[2] === 0x02) {
       this.reply([0x03, 0x0B, 0x02, 0x09]);
-      this.reply([0x03, 0x0C, 0x02, 0x08, 0x30, ...Array.from("7_New Order", (c) => c.charCodeAt(0))]);
+      for (const [id, name] of [...this.packs].sort((a, b) => a[0] - b[0])) {
+        // 03 0C 02 <pack id> <the name as ASCII>, for example id 08 then "07_New Order"
+        this.reply([0x03, 0x0C, 0x02, id, ...Array.from(name, (c) => c.charCodeAt(0))]);
+      }
+    } else if (t === 0x0B && (body[2] === 0x03 || body[2] === 0x04) && body.length > 3) {
+      this.reply([0x03, 0x0B, body[2], body[3], this.countOf(body[2], body[3]), 0x00]);
     } else if (t === 0x0B && body[2] === 0x05) {
+      this.reply([0x03, 0x0B, 0x05, body[3], this.countOf(5, body[3]), 0x00]);   // the count first, then the names, as the Tracks does
       for (const [k, name] of this.names) {
+        if (k.split(":").length !== 2) continue;                 // only samples are listed, as on the real Tracks
         const [p, s] = k.split(":").map(Number);
         if (p === body[3]) this.reply([0x03, 0x0C, 0x05, p, s, ...Array.from(name, (c) => c.charCodeAt(0))]);
       }
@@ -52,16 +63,44 @@ class FakeTracks {
       this.startOrDownload(body);
     } else if (t === 0x02 || t === 0x03 || t === 0x07) {
       this.uploadMessage(body, t);
+    } else if (t === 0x0D) {                                 // ask about / prepare a slot (found by testing: it erases nothing)
+      const s = body.slice(2, 5), data = this.slots.get(this.keyOf(s));
+      this.prepared.push(this.keyOf(s));
+      if (data) this.reply([0x03, 0x0D, ...s, ...TracksCore.nib(TracksCore.crc32(data), 8)]);
+      else this.reply([0x03, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, ...s, 0x07]);
     } else if (t === 0x08) {
       const s = body.slice(2, 5);
-      this.slots.delete(s[1] + ":" + s[2]);
-      this.names.delete(s[1] + ":" + s[2]);
+      if (this.staleCounts && !this.frozen) {                   // remember what the counts were before the first delete
+        this.staleCounts = false;                               // count for real while taking the snapshot
+        const snap = {};
+        for (const ty of [3, 4, 5]) for (const pk of this.packs.keys()) snap[ty + ":" + pk] = this.countOf(ty, pk);
+        this.frozen = snap;
+        this.staleCounts = true;
+      }
+      if (this.keyOf(s) !== this.refuseDeleteOf) {
+        this.slots.delete(this.keyOf(s));
+        this.names.delete(this.keyOf(s));
+      }
       this.ack(0, s);
     }
   }
 
+  // How many items of a type a pack holds: 3 = projects, 4 = patches, 5 = samples (what 03 0B 03|04|05 reports).
+  countOf(type, pack) {
+    if (this.staleCounts && this.frozen) return this.frozen[type + ":" + pack] || 0;
+    let n = 0;
+    for (const k of this.slots.keys()) {
+      const p = k.split(":").map(Number);
+      if (type === 5 ? p.length === 2 && p[0] === pack : p.length === 3 && p[0] === type && p[1] === pack) n++;
+    }
+    return n;
+  }
+
+  // Samples keep the key "pack:slot"; projects and patches are "item:pack:slot", so the two never collide.
+  keyOf(s) { return s[0] === 0x05 ? s[1] + ":" + s[2] : s[0] + ":" + s[1] + ":" + s[2]; }
+
   startOrDownload(body) {
-    const T = TracksCore, s = body.slice(10, 13), key = s[1] + ":" + s[2];
+    const T = TracksCore, s = body.slice(10, 13), key = this.keyOf(s);
     if (body[13] === 0x02) {                                 // download request
       const wav = this.slots.get(key);
       if (!wav) return this.reply([0x03, 0x06, ...s]);
@@ -82,8 +121,14 @@ class FakeTracks {
     this.uploadMsgs++;
     if (this.dropAckAt !== null && this.uploadMsgs === this.dropAckAt) return;
     if (t === 0x07) {
+      if (body[2] === 0x02) {                                   // a pack name
+        const id = body[3];
+        if (!this.slots.has("7:" + id + ":0") && !this.packs.has(id)) return this.reply([0x03, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, body[2], id, 0, 0x06]);
+        this.packs.set(id, String.fromCharCode(...body.slice(4)));
+        return this.ack(0, [body[2], id, 0]);
+      }
       const s = body.slice(2, 5);
-      this.names.set(s[1] + ":" + s[2], String.fromCharCode(...body.slice(5)));
+      this.names.set(this.keyOf(s), String.fromCharCode(...body.slice(5)));
       return this.ack(0, s);
     }
     const n = T.unnib(body.slice(2, 10)), s = body.slice(10, 13);

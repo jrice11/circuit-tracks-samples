@@ -64,7 +64,25 @@ function installFakeMidi(fake, asked) {
     return { inputs: new Map([["i", inPort]]), outputs: new Map([["o", outPort]]), onstatechange: null };
   };
   window.confirm = (q) => { asked.push(q); return true; };
+  window.prompt = (q, d) => { asked.push(q); return window.__promptAnswer === undefined ? d : window.__promptAnswer; };
 }
+
+const banner = () => text("banner");
+const rowButtons = (id) => Array.from(document.querySelectorAll("#" + id + " button[data-slot]"));
+const tableRows = (id) => Array.from(document.querySelectorAll("#" + id + " tr")).slice(1).map((r) => Array.from(r.cells).filter((c) => !c.querySelector("button")).map((c) => c.textContent).join("|"));
+const pick = (id, bytes, name) => { const dt = new DataTransfer(); dt.items.add(new File([bytes], name)); $(id).files = dt.files; };
+const choose = (id) => $(id).dispatchEvent(new Event("change"));
+const mode = (v) => { document.querySelector("input[name=mode][value=" + v + "]").checked = true; choose("start"); };
+
+// A synthetic project: the USER header, a 16-character name at byte 16, and filler.
+const mkProject = (name, fill) => {
+  const d = new Uint8Array(160780);
+  d.set([0x55, 0x53, 0x45, 0x52], 0);
+  d.set(Array.from(name.padEnd(16, " "), (c) => c.charCodeAt(0)), 16);
+  for (let i = 40; i < d.length; i++) d[i] = (i * fill + (i >> 5)) & 0xFF;
+  return d;
+};
+const sameBytes = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
 
 async function loadApp() {
   const page = await (await fetch("../index.html")).text();
@@ -76,130 +94,261 @@ async function loadApp() {
   });
 }
 
+
 async function main() {
   const fake = new FakeTracks(), asked = [];
   installFakeMidi(fake, asked);
+  const SAMPLE = (n, f) => { const d = new Uint8Array(44 + n); d.set([82, 73, 70, 70]); return d; };
+  fake.slots.set("8:0", SAMPLE(100)); fake.names.set("8:0", "00_existing.wav");
+  fake.slots.set("8:1", SAMPLE(100)); fake.names.set("8:1", "01_second.wav");
+  const PA = mkProject("Session 1", 7), PB = mkProject("Verse Idea", 11);
+  fake.slots.set("3:8:0", PA); fake.slots.set("3:8:3", PB);
   await loadApp();
-  check("starts with Connect on and Upload off", !$("connect").disabled && $("upload").disabled);
-  check("the hint says to connect first", /press Connect first/.test(text("hint")), text("hint"));
 
+  // ---- before connecting ----
+  check("starts with Connect on and everything else off", !$("connect").disabled && $("upload").disabled && $("projSave").disabled);
+  check("the screen says to press Connect", /Press Connect/.test(banner()) && /Press Connect first/.test(text("uploadHint")), banner());
+  check("the pack list is the first view; no tabs or pack bar yet", !$("packsView").hidden && $("samplesView").hidden && $("projectsView").hidden && $("tabs").hidden && $("packBar").hidden);
+
+  // ---- connect shows the packs; opening one shows its samples ----
+  fake.slots.set("24:3", SAMPLE(100)); fake.names.set("24:3", "03_other pack.wav");
   $("connect").click();
-  await until(() => text("log").includes("packs: 1"), "connect");
-  await idle();
-  check("shows the firmware build", text("status") === "connected: Circuit Tracks, firmware 4486", text("status"));
-  check("lists the pack", $("pack").textContent.includes("7_New Order"), $("pack").textContent);
-  check("Exchange Mode left after connect", fake.inExchange === false && fake.exchangeLeft === 1);
-  check("upload stays off until there is a plan", $("upload").disabled);
-  check("the hint now says to make the plan", /Check the plan/.test(text("hint")), text("hint"));
+  await until(() => tableRows("packs").length === 2, "the pack list"); await idle();
+  check("connect shows the firmware", text("status") === "connected: firmware 4486", text("status"));
+  check("the packs are listed with id and name", tableRows("packs").join(" ; ") === "8|07_New Order ; 24|23_New Order", tableRows("packs").join(" ; "));
+  check("every pack row has an Open button", rowButtons("packs").length === 2);
+  check("still on the pack list: no samples or tabs shown", $("samplesView").hidden && $("tabs").hidden && tableRows("samples").length === 0);
+  check("the banner tells you what to do next", /Tap Open/.test(banner()), banner());
+  rowButtons("packs").find((x) => x.dataset.slot === "8").click();
+  await until(() => tableRows("samples").length === 2, "the sample list"); await idle();
+  check("opening a pack shows its title, the back button and the tabs", $("packTitle").textContent === "Pack 8: 07_New Order" && !$("packBar").hidden && !$("tabs").hidden && $("packsView").hidden && !$("samplesView").hidden, $("packTitle").textContent);
+  check("the samples are listed with the numbers the Tracks shows", tableRows("samples").join(" ; ") === "1|00_existing.wav ; 2|01_second.wav", tableRows("samples").join(" ; "));
+  check("every sample row has its own Delete button", rowButtons("samples").length === 2);
+  check("Exchange Mode was left again", fake.inExchange === false);
+  check("upload stays off until files are chosen", $("upload").disabled && /Choose some audio files/.test(text("uploadHint")), text("uploadHint"));
 
-  check("the default mode takes any file names", document.querySelector("input[name=mode]:checked").value === "free");
-
-  // a plan from Koala names, given out of order
-  document.querySelector("input[name=mode][value=koala]").checked = true;
-  setFiles([fileOf("C02.wav", koalaWav(0.5, 330)), fileOf("C01.wav", koalaWav(1.0, 220))]);
-  $("plan").click();
-  await until(() => text("log").includes("Nothing sent yet"), "the plan");
-  await idle();
-  check("plan rows are in slot order with seconds and names", planRows().join(" ; ") === "33|32_C01.wav|1.00|C01.wav ; 34|33_C02.wav|0.50|C02.wav", planRows().join(" ; "));
-  check("planning sent nothing to the Tracks", fake.slots.size === 0 && !fake.log.some((l) => / 03 0[1237] /.test(l) && / 05 08 /.test(l)));
+  // ---- choosing files plans straight away, without a separate step ----
+  check("the default is first free slots", document.querySelector("input[name=mode]:checked").value === "free");
+  pick("files", new Uint8Array(0), "none"); $("files").value = "";
+  const wavs = [koalaWav(1.0, 220), koalaWav(0.5, 330)];
+  const dt = new DataTransfer(); dt.items.add(new File([wavs[1]], "snare 10.wav")); dt.items.add(new File([wavs[0]], "kick.wav")); $("files").files = dt.files;
+  choose("files");
+  await until(() => tableRows("planTable").length === 2, "the plan"); await idle();
+  check("the plan is in the first free slots, in name order, with lengths", tableRows("planTable").join(" ; ") === "3|02_kick.wav|1.0 s ; 4|03_snare 10.wav|0.5 s", tableRows("planTable").join(" ; "));
+  check("the button label shows how many files were chosen", /2 files chosen/.test(text("filesLabel")), text("filesLabel"));
+  check("planning sent nothing to the Tracks", !fake.log.some((l) => / 03 0[237] /.test(l)) && fake.slots.size === 5);
+  check("upload is on and says how many", !$("upload").disabled && /Ready: 2 samples/.test(text("uploadHint")), text("uploadHint"));
+  check("the screen says nothing was sent yet", /Nothing sent yet/.test(banner()), banner());
 
   $("upload").click();
-  await until(() => text("log").includes("all 2 uploaded and verified"), "the upload");
-  await idle();
-  const a = fake.slots.get("8:32"), b = fake.slots.get("8:33");
-  check("both samples stored", !!a && !!b);
-  const dvA = new DataView(a.buffer, a.byteOffset, a.length);
-  check("a stored sample is 16-bit mono 48 kHz with a plain 44-byte header",
-    dvA.getUint16(22, true) === 1 && dvA.getUint32(24, true) === 48000 && dvA.getUint16(34, true) === 16 &&
-    dvA.getUint32(40, true) === a.length - 44 && a.length === 44 + 96000, a.length);
+  await until(() => /All 2 uploaded/.test(banner()), "the upload"); await idle();
+  const a = fake.slots.get("8:2"), b = fake.slots.get("8:3");
+  check("both samples stored in the planned slots", !!a && !!b);
+  const dv = new DataView(a.buffer, a.byteOffset, a.length);
+  check("a stored sample is 16-bit mono 48 kHz with a plain 44-byte header", dv.getUint16(22, true) === 1 && dv.getUint32(24, true) === 48000 && dv.getUint16(34, true) === 16 && a.length === 44 + 96000, a.length);
   let peak = 0;
-  for (let i = 0; i < 48000; i++) peak = Math.max(peak, Math.abs(dvA.getInt16(44 + i * 2, true)));
-  check("level is the stereo mix (0.5 and 0.25 average to 0.375 of full scale)", Math.abs(peak / 32767 - 0.375) < 0.01, peak / 32767);
-  check("the half-second sample has half the data", b.length === 44 + 48000, b.length);
-  check("names stored", fake.names.get("8:32") === "32_C01.wav" && fake.names.get("8:33") === "33_C02.wav");
-  check("upload left Exchange Mode", fake.inExchange === false);
-  check("no confirmation asked for a plain upload", asked.length === 0);
+  for (let i = 0; i < 48000; i++) peak = Math.max(peak, Math.abs(dv.getInt16(44 + i * 2, true)));
+  check("level is the stereo mix (0.5 and 0.25 average to 0.375)", Math.abs(peak / 32767 - 0.375) < 0.01, peak / 32767);
+  check("names stored", fake.names.get("8:2") === "02_kick.wav" && fake.names.get("8:3") === "03_snare 10.wav");
+  check("no question was asked for a plain upload", asked.length === 0);
+  check("after an upload the list refreshes and the plan clears", tableRows("samples").length === 4 && tableRows("planTable").length === 0 && $("upload").disabled);
+  check("the file chooser is reset", $("files").files.length === 0 && /Choose audio files/.test(text("filesLabel")));
   check("progress bar finished", $("bar").value === 1);
-  check("the hint says ready, with the count", /Ready: 2 samples planned/.test(text("hint")), text("hint"));
-  check("buttons usable again", !$("connect").disabled && !$("upload").disabled);
+  check("Exchange Mode left after the upload", fake.inExchange === false);
 
-  // the same upload again is refused
+  // ---- Koala names and a used slot ----
+  mode("koala");
+  pick("files", koalaWav(0.2, 300), "C01.wav"); choose("files");
+  await until(() => tableRows("planTable").length === 1, "the koala plan"); await idle();
+  check("Koala names pick the slot", tableRows("planTable").join() === "33|32_C01.wav|0.2 s", tableRows("planTable").join());
+  pick("files", koalaWav(0.2, 300), "A01.wav"); choose("files");
+  await until(() => tableRows("planTable").join() === "1|00_A01.wav|0.2 s", "the A01 plan"); await idle();
   $("upload").click();
-  await until(() => text("log").includes("already in use"), "the refusal");
-  await idle();
-  check("second upload is refused and says which slots", /already in use: 33, 34/.test(text("log")));
-  check("the refused upload changed nothing", fake.slots.get("8:32") === a && fake.slots.get("8:33") === b);
-
-  // overwrite asks first, then replaces
+  await until(() => /already in use: 1/.test(banner()), "the refusal"); await idle();
+  check("a used slot is refused and nothing is written", /already in use: 1/.test(banner()) && fake.slots.get("8:0").length === 144);
+  check("a refusal is shown in red", $("banner").className === "bad");
   $("overwrite").checked = true;
-  const before = count(text("log"), "uploaded and verified");
   $("upload").click();
-  await until(() => count(text("log"), "uploaded and verified") >= before + 1, "the overwrite");
-  await idle();
-  check("overwrite asked for confirmation", asked.length === 1 && /Replace any samples/.test(asked[0]), asked[0]);
-  check("overwrite replaced the samples", fake.slots.get("8:32") !== a);
-
-  // names that are not Koala names, then fill-from mode
+  await until(() => /All 1 uploaded/.test(banner()), "the overwrite"); await idle();
+  check("ticking replace asks first, then replaces", asked.length === 1 && /Replace any samples/.test(asked[0]) && fake.slots.get("8:0").length > 1000, asked[0]);
   $("overwrite").checked = false;
-  setFiles([fileOf("kick.wav", koalaWav(0.2, 100))]);
-  document.querySelector("input[name=mode][value=koala]").checked = true;
-  $("plan").click();
-  await until(() => /not Koala pad names/.test(text("log")), "the name error");
-  await idle();
-  check("a non-Koala name is explained", /kick\.wav/.test(text("log")));
-  check("a failed plan leaves nothing to upload", $("upload").disabled);
-  document.querySelector("input[name=mode][value=start]").checked = true;
-  $("start").value = "50";
-  $("plan").click();
-  await until(() => !$("upload").disabled, "the fill-from plan");
-  await idle();
-  check("fill-from plan goes to slot 50", planRows().join() === "50|49_kick.wav|0.20|kick.wav", planRows().join());
 
-  // any file names: the first free slots, skipping what the Tracks says is used
-  fake.names.set("8:0", "00_existing.wav");
-  document.querySelector("input[name=mode][value=free]").checked = true;
-  setFiles([fileOf("snare 10.wav", koalaWav(0.1, 150)), fileOf("My Kick (final).wav", koalaWav(0.1, 60)), fileOf("snare 2.wav", koalaWav(0.1, 140))]);
-  $("plan").click();
-  await until(() => planRows().length === 3, "the free-slot plan");
-  await idle();
-  check("free mode: first free slots, names in natural order", planRows().map((r) => r.split("|").slice(0, 2).join("|")).join(" ; ") ===
-    "2|01_My Kick _final_.wav ; 3|02_snare 2.wav ; 4|03_snare 10.wav", planRows().join(" ; "));
-  check("free mode: upload is ready", !$("upload").disabled && /Ready: 3 samples/.test(text("hint")), text("hint"));
-  $("upload").click();
-  await until(() => text("log").includes("all 3 uploaded and verified"), "the free-mode upload");
-  await idle();
-  check("free mode: stored in those slots under those names", fake.slots.has("8:1") && fake.slots.has("8:2") && fake.slots.has("8:3") && !fake.slots.has("8:0") &&
-    fake.names.get("8:2") === "02_snare 2.wav", Array.from(fake.names.entries()).join());
-  document.querySelector("input[name=mode][value=free]").checked = true;
-  setFiles([]);
-  $("plan").click();
-  await until(() => /choose some audio files first/.test(text("log")), "the no-files message");
-  await idle();
-  check("no files chosen is explained", true);
+  // ---- a name that is not a Koala name is explained, and nothing can be uploaded ----
+  pick("files", koalaWav(0.1, 100), "kick.wav"); choose("files");
+  await until(() => /not Koala pad names/.test(banner()), "the name error"); await idle();
+  check("a non-Koala name is explained", /kick\.wav/.test(banner()) && $("banner").className === "bad", banner());
+  check("and Upload stays off", $("upload").disabled);
+  mode("free");
+  await until(() => tableRows("planTable").length === 1, "the free plan again"); await idle();
+  check("switching the option re-plans without choosing the file again", !$("upload").disabled && tableRows("planTable").length === 1);
+  $("files").value = ""; pick("files", new Uint8Array(0), "x"); $("files").value = ""; choose("files"); await idle();
+  check("no files means no plan", $("upload").disabled && tableRows("planTable").length === 0);
 
-  // delete
-  $("delSlot").value = "34";
-  $("delete").click();
-  await until(() => text("log").includes("slot 34 cleared"), "the delete");
-  await idle();
-  check("delete asked first", /Delete the sample in slot 34/.test(asked[1]), asked[1]);
-  check("delete cleared that slot only", !fake.slots.has("8:33") && fake.slots.has("8:32"));
-  const askedBefore = asked.length;
-  $("delSlot").value = "99";
-  $("delete").click();
-  await until(() => /type a slot from 1 to 64/.test(text("log")), "the slot error");
-  await idle();
-  check("delete refuses a slot outside 1-64 without asking", asked.length === askedBefore);
+  // ---- delete is a button on the row ----
+  const before = tableRows("samples").length;
+  rowButtons("samples").find((x) => x.dataset.slot === "1").click();
+  await until(() => tableRows("samples").length === before - 1, "the delete"); await idle();
+  check("the delete question names the sample", /Delete sample 2 \(01_second\.wav\) from pack 8/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  check("only that sample was removed", !fake.slots.has("8:1") && fake.slots.has("8:0") && fake.slots.has("8:2"));
+  check("the list shows the change", !tableRows("samples").some((r) => /second/.test(r)));
+  check("Exchange Mode left after a delete", fake.inExchange === false);
 
-  // list shows the Tracks' own names, with the numbers the Tracks displays
-  $("list").click();
-  await until(() => /named samples/.test(text("log")), "the list");
-  await idle();
-  const listed = Array.from(document.querySelectorAll("#samples tr")).slice(1).map(row);
-  check("list shows slot numbers as the Tracks does", listed.join() === "1|00_existing.wav,2|01_My Kick _final_.wav,3|02_snare 2.wav,4|03_snare 10.wav,33|32_C01.wav", listed.join());
+  // ---- the Projects tab ----
+  $("tabProjects").click();
+  await until(() => tableRows("projects").length === 2, "the project list"); await idle();
+  check("the tab switches the view", $("samplesView").hidden && !$("projectsView").hidden && $("tabProjects").classList.contains("on"));
+  check("projects are listed with slot, name and size", tableRows("projects").join(" ; ") === "1|Session 1|157 KB ; 4|Verse Idea|157 KB", tableRows("projects").join(" ; "));
+  check("each project has its own Delete button", rowButtons("projects").length === 2);
+  check("Save is on once projects are listed", !$("projSave").disabled);
+  check("Restore stays off until a file is chosen", $("projRestore").disabled);
+
+  const downloads = [], realClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () { if (this.download) downloads.push(this.download); else realClick.call(this); };
+  $("projSave").click();
+  await until(() => /Saved 2 files/.test(banner()), "the project save"); await idle();
+  check("save makes one file per project, named with pack, slot and name", downloads.join() === "pack08_slot01_Session 1.bin,pack08_slot04_Verse Idea.bin", downloads.join());
+  HTMLAnchorElement.prototype.click = realClick;
+
+  pick("projFile", mkProject("Restored One", 5), "restore.bin"); choose("projFile");
+  check("choosing a file shows its name and turns Restore on", /restore\.bin/.test(text("projFileLabel")) && !$("projRestore").disabled, text("projFileLabel"));
+  $("projSlot").value = "6";
+  $("projRestore").click();
+  await until(() => tableRows("projects").length === 3, "the restore"); await idle();
+  check("restore asked first, naming the file, project and slot", /Write restore\.bin \(Restored One\) into project slot 6 of pack 8/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  check("the project was written byte for byte", sameBytes(fake.slots.get("3:8:5"), mkProject("Restored One", 5)));
+  check("the other projects and the samples were not touched", sameBytes(fake.slots.get("3:8:0"), PA) && sameBytes(fake.slots.get("3:8:3"), PB) && fake.slots.has("8:0"));
+  check("the list now shows the new project", tableRows("projects").join(" ; ") === "1|Session 1|157 KB ; 4|Verse Idea|157 KB ; 6|Restored One|157 KB", tableRows("projects").join(" ; "));
+  check("the chosen file is cleared and Restore is off again", $("projFile").files.length === 0 && $("projRestore").disabled);
+
+  pick("projFile", mkProject("Other", 3), "other.bin"); choose("projFile");
+  $("projSlot").value = "1";
+  $("projRestore").click();
+  await until(() => /already holds a project/.test(banner()), "the used-slot refusal"); await idle();
+  check("restoring into a used slot is refused", sameBytes(fake.slots.get("3:8:0"), PA));
+  $("projOverwrite").checked = true;
+  $("projRestore").click();
+  await until(() => sameBytes(fake.slots.get("3:8:0"), mkProject("Other", 3)), "the overwrite"); await idle();
+  check("ticking replace overwrites, and the question says so", /REPLACES/.test(asked[asked.length - 1]));
+  $("projOverwrite").checked = false;
+
+  const askedBefore = asked.length, logged = fake.log.length;
+  pick("projFile", new Uint8Array(1000), "junk.bin"); choose("projFile");
+  $("projRestore").click();
+  await until(() => /not a project/.test(banner()), "the junk refusal"); await idle();
+  check("a file that is not a project is refused before anything is sent", fake.log.length === logged && asked.length === askedBefore);
+  $("projFile").value = ""; $("projSlot").value = "40"; pick("projFile", mkProject("X", 1), "x.bin"); choose("projFile");
+  $("projRestore").click();
+  await until(() => /from 1 to 32/.test(banner()), "the range message"); await idle();
+  check("project slots outside 1-32 are refused", /from 1 to 32/.test(banner()));
+
+  rowButtons("projects").find((x) => x.dataset.slot === "5").click();
+  await until(() => tableRows("projects").length === 2, "the project delete"); await idle();
+  check("the delete question names the project", /Delete project 6 \(Restored One\) from pack 8/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  check("only that project went; samples and the other projects stay", !fake.slots.has("3:8:5") && fake.slots.has("3:8:3") && fake.slots.has("8:2"));
+
+  // ---- going back to Samples, and a busy page ----
+  $("tabSamples").click();
+  await until(() => !$("samplesView").hidden && tableRows("samples").length > 0, "the samples tab"); await idle();
+  check("back on Samples the list is shown again", tableRows("samples").join(" ; ") === "1|00_A01.wav ; 3|02_kick.wav ; 4|03_snare 10.wav", tableRows("samples").join(" ; "));
   check("Exchange Mode is never left on", fake.inExchange === false);
+  // ---- whole packs: the controls inside an open pack ----
+  check("the pack tools are shown inside a pack", !$("packTools").hidden);
+  check("the pack's contents are shown from the Tracks", /holds 3 samples, 2 projects and 0 synth patches/.test(text("packContents")), text("packContents"));
+  check("the name box starts with the pack's name without its number", $("packName").value === "New Order", $("packName").value);
+
+  // ---- back to the pack list and into another pack ----
+  pick("files", koalaWav(0.1, 100), "left over.wav"); choose("files"); await idle();
+  $("back").click();
+  check("back shows the pack list again and hides the pack views", !$("packsView").hidden && $("samplesView").hidden && $("tabs").hidden && $("packBar").hidden && tableRows("packs").length === 2);
+  check("back drops the unsent plan and the chosen files", $("planTable").innerHTML === "" && $("files").files.length === 0 && $("upload").disabled);
+  const sentBefore = fake.log.length;
+  rowButtons("packs").find((x) => x.dataset.slot === "24").click();
+  await until(() => tableRows("samples").join() === "4|03_other pack.wav", "the other pack"); await idle();
+  check("another pack shows its own samples, not the first pack's", tableRows("samples").join() === "4|03_other pack.wav" && $("packTitle").textContent === "Pack 24: 23_New Order", tableRows("samples").join());
+  $("tabProjects").click();
+  await until(() => /Pack 24: 0 projects/.test(banner()), "the other pack's projects"); await idle();
+  check("and its own projects (none here)", tableRows("projects").length === 0 && /no projects/.test(text("projectsEmpty")), text("projectsEmpty"));
+  pick("files", koalaWav(0.2, 150), "into other.wav"); choose("files"); $("tabSamples").click(); await idle();
+  await until(() => tableRows("planTable").length === 1, "the plan in pack 24"); await idle();
+  $("upload").click();
+  await until(() => /All 1 uploaded/.test(banner()), "the upload into pack 24"); await idle();
+  check("an upload goes to the open pack only", fake.slots.has("24:0") && fake.names.get("24:0") === "00_into other.wav" && !fake.slots.has("8:4"), Array.from(fake.names.keys()).join());
+  // ---- new pack, rename, empty ----
+  $("back").click();
+  check("New empty pack is on the pack list and off inside a pack", !$("newPack").disabled && !$("packTools").hidden === false);
+  const idsBefore = tableRows("packs").map((r) => r.split("|")[0]).join();
+  window.__promptAnswer = "   ";
+  $("newPack").click(); await until(() => /needs a name/.test(banner()), "the empty-name refusal"); await idle();
+  check("a blank pack name is refused and nothing is written", tableRows("packs").map((r) => r.split("|")[0]).join() === idsBefore && !fake.packs.has(0));
+  window.__promptAnswer = null;
+  $("newPack").click(); await idle();
+  check("cancelling the name does nothing", tableRows("packs").length === 2 && fake.packs.size === 2);
+  window.__promptAnswer = "Drums & Co";
+  const askedBefore3 = asked.length;
+  $("newPack").click(); await until(() => /Created pack 0/.test(banner()), "the new pack"); await idle();
+  check("the new pack takes the first unused id (0), as the Tracks would", fake.packs.get(0) === "00_Drums _ Co", fake.packs.get(0));
+  check("the question named the id and the Tracks' slot number", /pack 0 \(slot 1 on the Tracks\)/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  check("the list on screen shows the new pack and the old ones", tableRows("packs").length === 3 && tableRows("packs")[0] === "0|00_Drums _ Co", tableRows("packs").join(" ; "));
+  check("the other packs were not touched", fake.packs.get(8) === "07_New Order" && fake.packs.get(24) === "23_New Order");
+  window.__promptAnswer = undefined;
+
+  rowButtons("packs").find((x) => x.dataset.slot === "0").click();
+  await until(() => /holds 0 samples, 0 projects and 0 synth patches/.test(text("packContents")), "the new pack opens"); await idle();
+  check("the new pack opens empty and the name box is filled in", $("packName").value === "Drums _ Co" && tableRows("samples").length === 0 && /no named samples/.test(text("samplesEmpty")));
+  pick("files", koalaWav(0.2, 250), "first.wav"); choose("files");
+  await until(() => tableRows("planTable").length === 1, "plan in the new pack"); await idle();
+  $("upload").click(); await until(() => /All 1 uploaded/.test(banner()), "upload into the new pack"); await idle();
+  check("you can add a sample to a new pack straight away", fake.slots.has("0:0") && fake.names.get("0:0") === "00_first.wav");
+
+  $("packName").value = "Renamed Kit";
+  $("renamePack").click(); await until(() => /Renamed pack 0/.test(banner()), "the rename"); await idle();
+  check("rename changes the name on the Tracks and on screen", fake.packs.get(0) === "00_Renamed Kit" && $("packTitle").textContent === "Pack 0: 00_Renamed Kit", fake.packs.get(0));
+  check("rename left the pack's sample alone", fake.slots.has("0:0"));
+  $("packName").value = "  ";
+  $("renamePack").click(); await until(() => /type a name first/.test(banner()), "the empty rename"); await idle();
+  check("an empty new name is refused", fake.packs.get(0) === "00_Renamed Kit");
+
+  // empty: wrong word, cancel, then the right word
+  fake.slots.set("3:0:2", mkProject("Song", 3)); fake.slots.set("4:0:1", new Uint8Array([1, 2, 3]));
+  window.__promptAnswer = "empty please";
+  $("clearPack").click(); await until(() => /you did not type EMPTY/.test(banner()), "the wrong word"); await idle();
+  check("the wrong confirmation word deletes nothing", fake.slots.has("0:0") && fake.slots.has("3:0:2") && fake.slots.has("4:0:1"));
+  check("the question listed exactly what would go", /1 sample, 1 project and 1 synth patch from pack 0/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  window.__promptAnswer = null;
+  $("clearPack").click(); await idle();
+  check("cancelling the question deletes nothing", fake.slots.has("0:0"));
+  window.__promptAnswer = "EMPTY";
+  $("clearPack").click(); await until(() => /Pack 0 is now empty/.test(banner()), "the clear", 600000); await idle();
+  check("emptying removed the sample, the project and the patch", !fake.slots.has("0:0") && !fake.slots.has("3:0:2") && !fake.slots.has("4:0:1"));
+  check("the pack is still in the list, with the same name", fake.packs.get(0) === "00_Renamed Kit", fake.packs.get(0));
+  check("the banner says how many items went", /3 items deleted/.test(banner()), banner());
+  check("the screen now shows the pack as empty", /holds 0 samples, 0 projects and 0 synth patches/.test(text("packContents")) && tableRows("samples").length === 0);
+  check("emptying left pack 24's sample alone", fake.slots.has("24:3") && fake.names.get("24:3") === "03_other pack.wav" && fake.slots.has("24:0"), Array.from(fake.slots.keys()).join());
+  check("Exchange Mode left after every pack operation", fake.inExchange === false);
+
+  // the factory pack needs a longer word
+  fake.packs.set(31, "30_Circuit Tracks Factory Pack"); fake.slots.set("31:9", koalaWav(0.1, 80)); fake.names.set("31:9", "09_factory.wav");
+  $("back").click(); await until(() => tableRows("packs").some((r) => /^0\|/.test(r)), "list"); await idle();
+  $("connect").click(); await until(() => tableRows("packs").some((r) => /^31\|/.test(r)), "reconnect"); await idle();
+  rowButtons("packs").find((x) => x.dataset.slot === "31").click();
+  await until(() => /holds 1 sample/.test(text("packContents")), "factory pack opens"); await idle();
+  window.__promptAnswer = "EMPTY";
+  $("clearPack").click(); await until(() => /you did not type EMPTY FACTORY/.test(banner()), "the factory refusal"); await idle();
+  check("the factory pack is not emptied by the ordinary word", fake.slots.has("31:9") && /Type EMPTY FACTORY/.test(asked[asked.length - 1]), asked[asked.length - 1]);
+  window.__promptAnswer = undefined;
+  $("back").click();
+  check("no pack tools on the pack list", $("packTools").hidden);
+
+  // the pack list is full: 32 ids in use
+  for (let i = 0; i < 32; i++) if (!fake.packs.has(i)) fake.packs.set(i, "x" + i);
+  $("connect").click(); await until(() => tableRows("packs").length === 32, "a full list"); await idle();
+  window.__promptAnswer = "One More";
+  $("newPack").click(); await until(() => /all 32 pack slots are in use/.test(banner()), "the full message"); await idle();
+  check("with no free pack slot the page says so and writes nothing", fake.packs.size === 32 && $("banner").className === "bad");
+  window.__promptAnswer = undefined;
+
+  check("the log keeps the history", /Deleted project 6/.test(text("log")) && /uploaded and read back identical/.test(text("log")));
 }
 
 main().then(() => { out.textContent += (fails ? fails + " of " + checks + " FAILED" : "ALL PASS (" + checks + " checks)") + "\n"; })
-  .catch((e) => { out.textContent += "FAIL test crashed: " + e.message + "\n" + (fails + 1) + " of " + checks + " FAILED\nlog was: " + text("log") + "\n"; });
-
+  .catch((e) => { out.textContent += "FAIL test crashed: " + e.message + "\n" + (fails + 1) + " of " + checks + " FAILED\nbanner was: " + banner() + "\nlog was: " + text("log") + "\n"; });

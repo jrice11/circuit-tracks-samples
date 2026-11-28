@@ -3,49 +3,152 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Circuit Tracks samples</title>
 <style>
-  body { font: 16px system-ui, sans-serif; margin: 12px; background: #111; color: #eee; max-width: 40em; }
-  h2 { margin: 0 0 8px; } h3 { margin: 18px 0 6px; }
-  button, select, input[type=number] { font-size: 17px; padding: 10px 14px; margin: 3px 4px 3px 0; }
-  button.danger { background: #a33; color: #fff; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: #111; color: #eee; padding-bottom: 6.5em; }
+  header { position: sticky; top: 0; z-index: 5; background: #111; border-bottom: 1px solid #333; padding: 8px 12px; }
+  header > div, main { max-width: 40em; margin-left: auto; margin-right: auto; }
+  main { padding: 0 12px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 22px 0 6px; }
+  p { margin: 6px 0; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
+  .row > select { flex: 1 1 12em; min-width: 0; }
+  button, select, input[type=number], .btn { font: inherit; padding: 10px 14px; min-height: 44px; border-radius: 8px; border: 1px solid #555; background: #2a2a2a; color: #eee; }
+  button.primary { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  button.danger { background: #6e2020; border-color: #a33; color: #fff; }
   button:disabled { opacity: .4; }
-  table { border-collapse: collapse; width: 100%; font-size: 14px; }
-  td, th { border-bottom: 1px solid #333; padding: 4px 6px; text-align: left; }
-  pre { white-space: pre-wrap; word-break: break-all; background: #000; padding: 8px; min-height: 5em; max-height: 14em; overflow: auto; }
-  .ok { color: #6f6; } .bad { color: #f66; } .dim { color: #999; }
-  progress { width: 100%; height: 18px; }
-  label { display: block; margin: 6px 0; }
+  button.small { min-height: 36px; padding: 6px 10px; margin-left: 4px; }
+  .btn { display: block; text-align: center; cursor: pointer; margin: 6px 0; }
+  button.wide { width: 100%; margin: 6px 0; }
+  input[type=number] { width: 5em; }
+  input[type=text] { flex: 1 1 10em; min-width: 0; font: inherit; padding: 10px 12px; min-height: 44px; border-radius: 8px; border: 1px solid #555; background: #1c1c1c; color: #eee; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; margin: 6px 0; }
+  th, td { border-bottom: 1px solid #333; padding: 6px 4px; text-align: left; vertical-align: middle; word-break: break-word; }
+  th:first-child, td:first-child { white-space: nowrap; width: 3.2em; }
+  td.act { text-align: right; white-space: nowrap; }
+  .tabs { display: flex; gap: 6px; margin-top: 6px; }
+  .tab { flex: 1; border-radius: 8px 8px 0 0; }
+  .tab.on { background: #eee; color: #111; border-color: #eee; }
+  .dim { color: #999; } .ok { color: #6f6; } .bad { color: #f66; }
+  .warn { color: #fa3; font-size: 13px; font-weight: normal; border: 1px solid #fa3; border-radius: 4px; padding: 0 6px; vertical-align: middle; }
+  .note { font-size: 14px; color: #bbb; }
+  details { margin: 14px 0; }
+  summary { padding: 8px 0; cursor: pointer; }
+  details label { display: block; margin: 8px 0; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #000; padding: 8px; max-height: 14em; overflow: auto; font-size: 13px; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: #1b1b1b; border-top: 1px solid #444; padding: 8px 12px; }
+  footer > * { max-width: 40em; margin-left: auto; margin-right: auto; }
+  #banner { min-height: 2.8em; font-size: 15px; }
+  progress { display: block; width: 100%; height: 14px; margin-top: 4px; }
+  body.busy table button { pointer-events: none; opacity: .5; }
 </style>
-<h2>Circuit Tracks samples</h2>
-<p class="dim">Plug the Tracks into the phone, close Novation Components, and keep this screen open while it works.
-Back up your packs first (the PC tool does that); a delete or an overwrite cannot be undone.</p>
-<p class="dim">Unofficial: not made or supported by Novation. It uses sysex commands worked out from a USB capture, so use it at your own risk.
-Everything runs in your browser; no file leaves your device.</p>
 
-<button id="connect">Connect</button> <span id="status" class="dim">not connected</span>
+<header>
+  <div>
+    <h1>Circuit Tracks samples</h1>
+    <div class="row">
+      <button id="connect" class="primary">Connect</button>
+      <span id="status" class="dim">not connected</span>
+    </div>
+    <div class="row" id="packBar" hidden>
+      <button id="back" class="small">&larr; All packs</button>
+      <strong id="packTitle"></strong>
+    </div>
+    <div class="tabs" id="tabs" hidden>
+      <button id="tabSamples" class="tab on">Samples</button>
+      <button id="tabProjects" class="tab">Projects</button>
+    </div>
+  </div>
+</header>
 
-<h3>Pack</h3>
-<select id="pack" disabled></select>
-<button id="list" disabled>Show its samples</button>
-<table id="samples"></table>
+<main>
+  <p class="note">Unofficial tool, use at your own risk: back up what matters first, and close Novation Components while this is open. See "About" at the bottom.</p>
 
-<h3>Upload</h3>
-<input type="file" id="files" multiple accept="audio/*,.wav,.flac,.mp3,.ogg,.aif,.aiff">
-<label><input type="radio" name="mode" value="free" checked> Any file names: use the first free slots, in file name order</label>
-<label><input type="radio" name="mode" value="koala"> Koala names pick the slot (A01 .. D16 = slots 1 .. 64)</label>
-<label><input type="radio" name="mode" value="start"> Fill consecutive slots in name order, from slot
-  <input type="number" id="start" min="1" max="64" value="1" style="width:4.5em"></label>
-<label><input type="checkbox" id="overwrite"> Replace samples already in those slots</label>
-<button id="plan" disabled>Check the plan (sends nothing)</button>
-<table id="planTable"></table>
-<button id="upload" disabled>Upload</button>
-<div id="hint" class="dim"></div>
-<progress id="bar" value="0" max="1" hidden></progress>
+  <section id="packsView">
+    <h2>Your packs</h2>
+    <p id="packsEmpty" class="dim">Press Connect to begin.</p>
+    <table id="packs"></table>
+    <button id="newPack" class="primary wide" disabled>New empty pack</button>
+    <p class="note">Tap Open to see and change a pack's samples and projects. A new pack starts empty, and you add samples and projects to it afterwards.</p>
+  </section>
 
-<h3>Delete one sample</h3>
-<input type="number" id="delSlot" min="1" max="64" placeholder="slot" style="width:5em">
-<button id="delete" class="danger" disabled>Delete</button>
+  <section id="samplesView" hidden>
+    <h2>Samples in this pack</h2>
+    <p id="samplesEmpty" class="dim">Press Connect to begin.</p>
+    <table id="samples"></table>
 
-<h3>Log</h3>
-<pre id="log"></pre>
+    <h2>Add samples</h2>
+    <p class="dim">Choose any audio files. They are converted here to what the Tracks stores (16-bit, mono, 48 kHz) and
+    planned into the first free slots in file-name order. Nothing is sent until you press Upload.</p>
+    <label class="btn" id="filesLabel" for="files">Choose audio files</label>
+    <input type="file" id="files" multiple hidden accept="audio/*,.wav,.flac,.mp3,.ogg,.aif,.aiff">
+    <table id="planTable"></table>
+    <button id="upload" class="primary wide" disabled>Upload</button>
+    <p id="uploadHint" class="dim"></p>
+    <details>
+      <summary>Options: which slots, replacing</summary>
+      <label><input type="radio" name="mode" value="free" checked> First free slots, in file-name order</label>
+      <label><input type="radio" name="mode" value="koala"> Koala pad names pick the slot (A01 .. D16 = slots 1 .. 64)</label>
+      <label><input type="radio" name="mode" value="start"> Consecutive slots from number <input type="number" id="start" min="1" max="64" value="1"></label>
+      <label><input type="checkbox" id="overwrite"> Replace samples already in those slots</label>
+    </details>
+  </section>
+
+  <section id="projectsView" hidden>
+    <h2>Projects in this pack <span class="warn">experimental</span></h2>
+    <p class="dim">A project is a whole song (about 160 KB). Saving only reads from the Tracks and puts a file on this
+    device. The files are Novation's own format: they are backups, not MIDI files.</p>
+    <p id="projectsEmpty" class="dim">Press Connect to begin.</p>
+    <table id="projects"></table>
+    <button id="projSave" class="wide" disabled>Save all of these to files</button>
+
+    <h2>Restore a project</h2>
+    <p class="dim">Put a saved file back. Only restoring into an <b>empty</b> slot has been tested, on one Tracks
+    (firmware 4486). A project may depend on the samples and synth patches of the pack it came from, so in a different
+    pack it may sound different.</p>
+    <label class="btn" id="projFileLabel" for="projFile">Choose a saved project file</label>
+    <input type="file" id="projFile" hidden accept=".bin,.ncs,application/octet-stream">
+    <div class="row"><span>Into project slot</span> <input type="number" id="projSlot" min="1" max="32" value="1"></div>
+    <details>
+      <summary>Option: replace a project that is already there</summary>
+      <label><input type="checkbox" id="projOverwrite"> Replace the project in that slot (this has not been tested)</label>
+    </details>
+    <button id="projRestore" class="primary wide" disabled>Restore</button>
+  </section>
+
+  <section id="packTools" hidden>
+    <details>
+      <summary>This pack: rename or empty it</summary>
+      <p class="dim">The Tracks has no way to remove a pack from its list that has been found. <b>Empty</b> deletes every
+      sample, project and synth patch in it and leaves an empty pack with the same name. This cannot be undone: save
+      what you want first.</p>
+      <div class="row"><input type="text" id="packName" maxlength="27" placeholder="pack name" aria-label="Pack name">
+        <button id="renamePack" disabled>Rename</button></div>
+      <p id="packContents" class="dim"></p>
+      <button id="clearPack" class="danger wide" disabled>Empty this pack&hellip;</button>
+    </details>
+  </section>
+
+  <details>
+    <summary>Log</summary>
+    <pre id="log"></pre>
+  </details>
+
+  <details>
+    <summary>About</summary>
+    <p class="note">Not made or supported by Novation. It uses messages worked out by watching Novation Components talk to
+    one Circuit Tracks (firmware 4486), so other firmware may differ and a bug could overwrite or delete things on your
+    device. Everything runs in your browser; no file leaves your device. Delete was found by trial on a test sample.
+    Source, tests and the message notes: <a href="https://github.com/jrice11/circuit-tracks-samples" style="color:#8cf">github.com/jrice11/circuit-tracks-samples</a>.</p>
+  </details>
+</main>
+
+<footer>
+  <div id="banner" class="dim" role="status" aria-live="polite">Press Connect to begin.</div>
+  <progress id="bar" value="0" max="1" hidden></progress>
+</footer>
 <script src="tracks_core.js"></script>
 <script src="tracks_app.js"></script>
+

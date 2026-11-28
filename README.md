@@ -20,9 +20,14 @@ network requests of its own, and your audio never leaves your device.
 1. Use **Chrome** (or a Chromium browser). WebMIDI with sysex is needed: iPhone and iPad browsers do not have it, Firefox
    does not allow it by default.
 2. Connect the Tracks by USB (on a phone, a data cable, with the phone acting as USB host) and close Novation Components.
-3. **Connect**, allow MIDI and sysex when Chrome asks (and the USB permission box on Android, if it appears).
-4. Pick a pack, choose your audio files, press **Check the plan**. It shows which slot each file will go to and what the
-   Tracks will call it, and sends nothing. Then **Upload**.
+3. Press **Connect** and allow MIDI and sysex when Chrome asks (and the USB permission box on Android, if it appears).
+   The page lists the packs on the Tracks.
+4. Tap **Open** on a pack. Its **Samples** and **Projects** tabs show what is inside, and **All packs** takes you back. Each row has
+   its own Delete button. To add samples, choose your audio files: the plan (slot, name, length) appears at once and nothing is
+   sent until you press **Upload**. The status line at the bottom of the screen always shows the last thing that happened; the
+   Log keeps the history.
+
+On the pack list, **New empty pack** makes a pack in the first unused number. Inside a pack, "This pack: rename or empty it" renames it, or **empties** it: every sample, project and synth patch is deleted and an empty pack stays in the list (no way to remove a pack from the list was found). Emptying asks you to type a word first, and the factory packs need a longer one. Creating a pack and renaming one were tested on a real Tracks; emptying was tested there on packs holding a sample and a project, and a pack with synth patches only against a simulation.
 
 Any audio the browser can decode works (wav, flac, mp3, ogg...). Each file is converted in the browser to what the Tracks
 stores: **16-bit, mono, 48 kHz** (stereo is averaged to mono). Slots are numbered 1-64 as the Tracks shows them.
@@ -37,6 +42,11 @@ Safety built in: nothing is sent while you plan; a slot that already holds a sam
 (and confirm); each sample is **read back from the Tracks and compared** with what was sent, and the upload stops at the
 first problem; Exchange Mode (which locks the Tracks' controls) is always left again, also after errors.
 
+**Projects (experimental).** The page can also save a pack's projects to files, restore a saved file into a project slot, and
+delete a project. A project is a whole song (about 160 KB). The files are Novation's own format, kept byte for byte: they are
+backups, not MIDI files, and nothing here converts them. Only restoring into an **empty** slot of another pack has been tested.
+Overwriting a project, and restoring into a pack with different samples or patches (the project may depend on them), have not.
+
 `diagnose.html` is a read-only page that connects, pings and lists packs. Use it first if Connect fails, and paste its log
 into an issue.
 
@@ -47,9 +57,14 @@ python3 tools/tracks_samples.py list    8                      # samples in pack
 python3 tools/tracks_samples.py upload  8 30 kick.wav          # slot 30 of pack 8 (refuses a used slot)
 python3 tools/tracks_samples.py bulk    8 ~/exports            # a folder, Koala names or --start N
 python3 tools/tracks_samples.py delete  8 30 --yes
+python3 tools/tracks_samples.py projects ~/tracks-projects         # every project and synth patch, byte for byte (read-only)
+python3 tools/tracks_samples.py project-upload 8 5 some_project.bin    # into an EMPTY slot; --overwrite is untested
+python3 tools/tracks_samples.py project-delete 8 5 --yes
+python3 tools/tracks_samples.py pack-create 28 "My pack"             # an unused pack number
+python3 tools/tracks_samples.py pack-clear 28 --yes                 # empties it; the pack stays in the list
 python3 tools/tracks_probe.py ping                             # read-only checks
 ```
-`backup` saves **samples only**: not projects, patches, sequences or settings. Close Novation Components first, it holds the port.
+`backup` saves **samples only**; `projects` saves projects and synth patches. Nothing here saves the Tracks' settings, and the 2-byte pack item is not understood. Close Novation Components first, it holds the port.
 
 ## How much has it been tested
 
@@ -59,6 +74,9 @@ Be realistic about this before trusting it with samples you care about.
   Python and JavaScript versions are checked against each other. Samples read back from the Tracks matched what was sent.
 - The web page was developed against a **simulated Tracks** (`test/fake_tracks.js`), and the author has used it on one Android
   phone to upload a sample. It has **not** had wide testing: no other phones, Android versions or Tracks units.
+- **Projects:** read twice with identical results, and one was restored into an empty slot of another pack and deleted again with
+  every other item unchanged. Overwrite and cross-pack sound are untested; the page marks the feature experimental.
+- **Packs:** create and rename were tried on one Tracks, as was emptying a pack that held one sample (the rest of the Tracks was unchanged afterwards). Emptying was tried on a pack holding one sample and then on one holding a sample and a project; a pack with synth patches has only run against the simulation.
 - **Delete is not something Components was seen doing.** It was found by sending candidate messages to a throwaway sample.
   Nothing else in the pack changed (compared with a backup), but treat it as lightly tested.
 - An early upload attempt left an **unexplained extra copy** of a sample in another slot. The cause was probably the name's

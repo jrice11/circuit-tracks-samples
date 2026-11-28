@@ -54,6 +54,45 @@ The host sends the same three kinds of message, and waits for an acknowledgement
 doing this.** It was found by sending candidate messages one at a time to a throwaway test sample and checking the
 slot after each. Nothing else in the pack changed (compared against a backup), but treat it as lightly tested.
 
+## Projects and synth patches
+Projects and patches move with the same start / data / end / name messages as samples. Only the item type in `SEL`
+changes: `SEL` is `<type> <pack> <slot>`, with type `05` for samples, **`03` for projects** and **`04` for synth patches**. These were
+seen in a USB capture of Novation Components copying one pack into another, which also carried one 2-byte item of
+type `07` (not used here; its meaning is unknown).
+
+| Type | Slots | Size | Notes |
+|---|---|---|---|
+| `03` project | 0-31 | 160780 bytes, always, on this unit | starts with the ASCII text `USER`; the project's name is 16 ASCII characters at byte 16 |
+| `04` patch | 0-15 | 3924 bytes (one of 1876 seen) | the patch name is the first 16 ASCII characters |
+
+Read them exactly like a sample (`H 03 01 00*8 SEL 02 F7`); an empty slot is answered with `H 03 06 SEL F7`. The size and CRC-32
+in the start and end messages are checked in the tools. **The bytes are Novation's own format and have not been decoded**;
+the tools only store and return them unchanged.
+
+Writing a project differs from a sample in two ways seen in the capture:
+- Before the start message Components sends `H 03 0D SEL F7`, answered by `H 03 05 00*8 00 00 00 07 F7` (meaning unknown).
+- The name sent last is `<slot>_<project name>.ncs`, for example `04_User Session.ncs`.
+
+What was tested: two reads of the same pack gave identical bytes; one project was written into an empty slot of another pack,
+read back identical, and then deleted with `H 03 08 SEL F7`; all 210 items on the unit were identical to a backup taken before
+that test. **Not tested:** overwriting an existing project, restoring into a pack whose samples and patches differ from the
+pack the project came from, other firmware versions.
+
+## Whole packs
+A pack is a number (0-31), a name, and the items inside it. There is no "create" or "delete pack" message. What was seen:
+- **The name:** `H 03 07 02 <pack> <ASCII name> F7`, answered `H 03 04 00*8 02 <pack> 00 F7`. The text is `<pack - 1, two digits>_<name>`, so pack 29 is `28_name`; the longest seen is 30 characters. Packs are listed with `03 0B 02`, and the Tracks adds one to the number when it shows a slot (pack 29 is "slot 30" in Novation Components).
+- **A 2-byte item** of type `07`, slot 0, with the data `00 00`, written like a sample (start, one data message, end). Its meaning is unknown. A pack made in Components read back as `01 00` for a moment after being named, then `00 00`.
+- **Contents:** `H 03 0B 03|04|05 <pack> F7` is answered `H 03 0B <03|04|05> <pack> <count> 00 F7`: projects, patches, samples.
+- **`H 03 0D <type> <pack> <slot> F7`** asks about one slot. An empty slot is answered `H 03 05 00*8 00 00 00 07 F7`. An occupied slot is answered `H 03 0D <type> <pack> <slot> <the item's CRC-32 as 8 nibbles> F7`. **It erases nothing**: an early guess that it did was wrong, and was found out by testing.
+
+Novation Components sends `0D` for all 64 project, 16 patch and 64 sample slots when you send a blank pack over an existing one. In the capture the destination was already empty, so no deletes appear in it.
+
+**What the tools do, which Components was not seen doing:**
+- *Create*: write the 2-byte item and the name to an unused pack number. A name sent alone was ignored. Tested on one Tracks.
+- *Empty a pack*: ask about every slot with `0D`, delete each occupied one with `03 08`, rewrite the 2-byte item and the name, and check that the counts read 0/0/0. Tested on a pack holding one sample and on one holding a sample and a project; synth patches have been tested only against the simulator.
+- *Rename*: the name message alone. Tested on one Tracks.
+- There is **no way found to remove a pack from the list**: an emptied pack stays, empty.
+
 ## 7-bit packing
 Raw bytes go out in groups of 7. Each group is preceded by one byte whose bit j holds the top bit of byte j of the
 group; the 7 bytes that follow have their top bit cleared. The last group may be shorter. Decoding reverses this.

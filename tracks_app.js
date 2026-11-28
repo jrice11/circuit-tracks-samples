@@ -1,18 +1,25 @@
 // The page logic of index.html. The protocol itself is in tracks_core.js (tested against a USB capture and a
 // simulated Tracks by test/run.sh); this file only connects WebMIDI to it and draws the screen.
+//
+// How the page flows: Connect, then pick a pack. The Samples and Projects tabs show what is in that pack by themselves.
+// Choosing audio files plans the upload at once (nothing is sent), and Upload sends the plan. Delete is a button on each row.
 "use strict";
 (function () {
   const T = TracksCore;
   const $ = (id) => document.getElementById(id);
   const logEl = $("log");
-  let input = null, output = null, queue = [], waiter = null, partial = null, busy = false, jobs = [], wakeLock = null;
+  let input = null, output = null, queue = [], waiter = null, partial = null, busy = false, wakeLock = null;
+  let jobs = [], tab = "samples", projects = null, projectsPack = null;   // projects: the last read of projectsPack
+  let currentPack = null, packList = {};                                    // the open pack (null = the pack list is shown)
 
-  function say(text, cls) {
+  // The footer always shows the last thing that happened; the log keeps the history.
+  function say(text, cls, quiet) {
     const line = document.createElement("div");
     if (cls) line.className = cls;
     line.textContent = text;
     logEl.appendChild(line);
     logEl.scrollTop = logEl.scrollHeight;
+    if (!quiet) { $("banner").textContent = text; $("banner").className = cls || "dim"; }
   }
 
   // ---- the WebMIDI port, in the shape TracksCore wants ----
@@ -40,17 +47,26 @@
     },
   };
 
+  const connected = () => !!output;
+  const pack = () => currentPack;
+
   function setButtons() {
-    const on = !!output && !busy;
-    for (const id of ["pack", "list", "delete"]) $(id).disabled = !on;
-    $("plan").disabled = busy;
-    $("upload").disabled = !on || !jobs.length;
+    const on = connected() && !busy;
+    document.body.classList.toggle("busy", busy);
     $("connect").disabled = busy;
-    // Say why Upload is off, in the order the steps have to be done.
-    $("hint").textContent = busy ? "working: keep this screen open"
-      : !output ? "Upload is off: press Connect first (and it must say \"connected\")"
-      : !jobs.length ? "Upload is off: choose files, then press \"Check the plan\" (it must list your samples without an error)"
-      : "Ready: " + jobs.length + " sample" + (jobs.length > 1 ? "s" : "") + " planned. Press Upload.";
+    $("back").disabled = busy;
+    $("upload").disabled = !on || !jobs.length;
+    $("newPack").disabled = !on;
+    $("renamePack").disabled = !on || currentPack === null;
+    $("clearPack").disabled = !on || currentPack === null;
+    $("projSave").disabled = !on || !(projects && projects.length);
+    $("projRestore").disabled = !on || !$("projFile").files.length;
+    const files = $("files").files.length;
+    $("uploadHint").textContent = busy ? "Working: keep this screen open."
+      : !connected() ? "Press Connect first."
+      : !files ? "Choose some audio files and the plan appears here."
+      : !jobs.length ? "Nothing to upload: see the message at the bottom of the screen."
+      : "Ready: " + jobs.length + " sample" + (jobs.length > 1 ? "s" : "") + " planned for the slots above. Press Upload.";
   }
 
   // Run one operation at a time; the buttons stay off while it works.
@@ -73,7 +89,7 @@
   async function connect() {
     if (!navigator.requestMIDIAccess) throw new Error("this browser has no WebMIDI: use Chrome on Android, from an https address");
     const midi = await navigator.requestMIDIAccess({ sysex: true });
-    midi.onstatechange = (e) => say("port " + e.port.state + ": " + e.port.type + " " + e.port.name, "dim");
+    midi.onstatechange = (e) => say("port " + e.port.state + ": " + e.port.type + " " + e.port.name, "dim", true);
     await new Promise((r) => setTimeout(r, 1500));
     input = [...midi.inputs.values()].find((p) => /circuit tracks/i.test(p.name));
     output = [...midi.outputs.values()].find((p) => /circuit tracks/i.test(p.name));
@@ -86,50 +102,72 @@
     const ping = await T.ask(port, T.bytes([0xF0, 0x00, 0x20, 0x29, 0x00, 0x70, 0xF7]));
     const p = ping.find((m) => m.length >= 19 && m[4] === 0 && m[5] === 0x70);
     if (!p || p[7] !== 4) throw new Error("the device did not answer like a Circuit Tracks");
-    $("status").textContent = "connected: Circuit Tracks, firmware " + ((p[14] << 7) | p[15]);
+    $("status").textContent = "connected: firmware " + ((p[14] << 7) | p[15]);
     $("status").className = "ok";
-    const packs = await T.withExchange(port, () => T.packNames(port));
-    const sel = $("pack");
-    sel.innerHTML = "";
-    for (const id of Object.keys(packs).map(Number).sort((a, b) => a - b)) {
-      const o = document.createElement("option");
-      o.value = id; o.textContent = id + "  " + packs[id];
-      sel.appendChild(o);
-    }
-    say("packs: " + Object.keys(packs).length, "ok");
+    packList = await T.withExchange(port, () => T.packNames(port));
+    showHome();
+    say("Connected. " + Object.keys(packList).length + " packs found. Tap Open on the one you want.", "ok");
   }
 
-  const pack = () => +$("pack").value;
-
-  async function list() {
-    const names = await T.withExchange(port, async () => { await T.openPack(port, pack()); return T.slotNames(port, pack()); });
-    const rows = Object.keys(names).map(Number).sort((a, b) => a - b);
-    const t = $("samples");
-    t.innerHTML = "<tr><th>slot</th><th>name on the Tracks</th></tr>";
-    for (const s of rows) {
+  // Draw a table; with actionLabel each row ends in a button carrying its slot. rows: [[cells...], slot]
+  function drawTable(id, head, rows, actionLabel, cls = "danger") {
+    const t = $(id);
+    t.innerHTML = "";
+    if (!rows.length) return;
+    const hr = t.insertRow();
+    for (const h of head.concat(actionLabel ? [""] : [])) { const th = document.createElement("th"); th.textContent = h; hr.appendChild(th); }
+    for (const [cells, slot] of rows) {
       const tr = t.insertRow();
-      tr.insertCell().textContent = s + 1;
-      tr.insertCell().textContent = names[s];
+      for (const c of cells) tr.insertCell().textContent = c;
+      if (actionLabel) {
+        const td = tr.insertCell();
+        td.className = "act";
+        const b = document.createElement("button");
+        b.className = "small " + cls; b.textContent = actionLabel; b.dataset.slot = slot;
+        td.appendChild(b);
+      }
     }
-    say("pack " + pack() + ": " + rows.length + " named samples (the Tracks' own list; the upload checks the slots itself)", "ok");
   }
 
+  async function showSamples() {
+    let counts;
+    const names = await T.withExchange(port, async () => {
+      await T.openPack(port, pack());
+      const n = await T.slotNames(port, pack());
+      counts = await T.packCounts(port, pack());
+      return n;
+    });
+    setPackInfo(counts);
+    const slots = Object.keys(names).map(Number).sort((a, b) => a - b);
+    drawTable("samples", ["Slot", "Name"], slots.map((s) => [[s + 1, names[s]], s]), "Delete");
+    $("samplesEmpty").textContent = slots.length ? "" : "This pack has no named samples.";
+    say("Pack " + pack() + ": " + slots.length + " sample" + (slots.length === 1 ? "" : "s") + ".", "dim");
+  }
+
+  async function deleteSample(slot) {
+    const name = $("samples").querySelector("button[data-slot='" + slot + "']").closest("tr").cells[1].textContent;
+    if (!confirm("Delete sample " + (slot + 1) + " (" + name + ") from pack " + pack() + "? This cannot be undone.")) return;
+    await T.withExchange(port, async () => { await T.openPack(port, pack()); await T.deleteSlot(port, pack(), slot); });
+    say("Deleted sample " + (slot + 1) + " (" + name + ").", "ok");
+    await showSamples();
+    if ($("files").files.length) await makePlan();            // the free slots changed
+  }
+
+  // Free slots come from the Tracks' own name list; the upload still checks every slot itself before it writes.
   async function makePlan() {
     jobs = [];
     $("planTable").innerHTML = "";
     const files = Array.from($("files").files);
-    if (!files.length) throw new Error("choose some audio files first");
+    if (!files.length) return;
     const mode = document.querySelector("input[name=mode]:checked").value;
     let plan;
     if (mode === "free") {
-      if (!output) throw new Error("press Connect first: finding free slots needs the Tracks");
       const names = await T.withExchange(port, async () => { await T.openPack(port, pack()); return T.slotNames(port, pack()); });
-      plan = T.planFree(files, Object.keys(names).map(Number));   // the upload itself still checks every slot before it writes
+      plan = T.planFree(files, Object.keys(names).map(Number));
     } else {
       plan = T.planBulk(files, mode === "start" ? +$("start").value - 1 : null);
     }
-    const t = $("planTable");
-    t.innerHTML = "<tr><th>slot</th><th>name</th><th>seconds</th><th>file</th></tr>";
+    const rows = [];
     let total = 0;
     for (const p of plan) {
       const wav = await T.toTracksWav(await p.file.arrayBuffer());
@@ -137,17 +175,15 @@
       total += secs;
       const job = { slot: p.slot, wav, name: T.defaultName(p.slot, p.file.name) };
       jobs.push(job);
-      const tr = t.insertRow();
-      tr.insertCell().textContent = p.slot + 1;
-      tr.insertCell().textContent = job.name;
-      tr.insertCell().textContent = secs.toFixed(2);
-      tr.insertCell().textContent = p.file.name;
+      rows.push([[p.slot + 1, job.name, secs.toFixed(1) + " s"], p.slot]);
     }
-    say(jobs.length + " samples, " + total.toFixed(1) + " s in all. The Tracks holds about 196 s in total, shared with what is already on it. Nothing sent yet.", "ok");
+    drawTable("planTable", ["Slot", "Will be called", "Length"], rows, null);
+    say(jobs.length + " sample" + (jobs.length > 1 ? "s" : "") + " planned, " + total.toFixed(1) + " s in all. Nothing sent yet: press Upload. " +
+      "The Tracks holds about 196 s in total.", "ok");
   }
 
   async function upload() {
-    if (!jobs.length) throw new Error("make the plan first");
+    if (!jobs.length) throw new Error("choose some audio files first");
     const overwrite = $("overwrite").checked;
     if (overwrite && !confirm("Replace any samples already in those " + jobs.length + " slots? This cannot be undone.")) return;
     const bar = $("bar");
@@ -155,25 +191,223 @@
     let done = 0;
     await T.bulkUpload(port, pack(), jobs, {
       overwrite,
-      onStep: (j, step) => { if (step === "verified") { done++; say("slot " + (j.slot + 1) + " " + j.name + ": uploaded and read back identical", "ok"); } },
+      onStep: (j, step) => { if (step === "verified") { done++; say("Slot " + (j.slot + 1) + " " + j.name + ": uploaded and read back identical.", "ok"); } },
       onProgress: (j, i, n) => { bar.value = (done + i / n) / jobs.length; },
     });
     bar.value = 1;
-    say("all " + done + " uploaded and verified", "ok");
+    say("All " + done + " uploaded and verified.", "ok");
+    jobs = [];
+    $("planTable").innerHTML = "";
+    $("files").value = "";
+    $("filesLabel").textContent = "Choose audio files";
+    await showSamples();
   }
 
-  async function del() {
-    const slot = +$("delSlot").value;
-    if (!(slot >= 1 && slot <= 64)) throw new Error("type a slot from 1 to 64");
-    if (!confirm("Delete the sample in slot " + slot + " of pack " + pack() + "? This cannot be undone.")) return;
-    await T.withExchange(port, async () => { await T.openPack(port, pack()); await T.deleteSlot(port, pack(), slot - 1); });
-    say("slot " + slot + " cleared", "ok");
+
+  // ---- projects ----
+  const kb = (n) => Math.round(n / 1024) + " KB";
+
+  async function showProjects() {
+    projectsPack = pack();
+    let counts;
+    projects = await T.withExchange(port, async () => {
+      await T.openPack(port, projectsPack);
+      const r = await T.readProjects(port, projectsPack, (s, name) => say("Reading project " + (s + 1) + ": " + name, "dim"));
+      counts = await T.packCounts(port, projectsPack);
+      return r;
+    });
+    setPackInfo(counts);
+    drawTable("projects", ["Slot", "Name", "Size"], projects.map((p) => [[p.slot + 1, p.name, kb(p.data.length)], p.slot]), "Delete");
+    $("projectsEmpty").textContent = projects.length ? "" : "This pack has no projects.";
+    say("Pack " + projectsPack + ": " + projects.length + " project" + (projects.length === 1 ? "" : "s") + ".", "dim");
   }
 
-  for (const [id, label, fn] of [["connect", "connect", connect], ["list", "list", list], ["plan", "plan", makePlan], ["upload", "upload", upload], ["delete", "delete", del]]) {
-    $(id).onclick = () => run(label, fn);
+  function download(name, bytes) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
-  say("secure context: " + window.isSecureContext + "   WebMIDI: " + !!navigator.requestMIDIAccess, "dim");
+
+  // One file per project, named after the pack, the slot and the project: pack08_slot05_Session 1.bin
+  async function saveProjects() {
+    if (!projects || !projects.length) throw new Error("this pack has no projects to save");
+    for (const p of projects) {
+      const name = "pack" + String(projectsPack).padStart(2, "0") + "_slot" + String(p.slot + 1).padStart(2, "0") + "_" +
+        p.name.replace(/[^A-Za-z0-9_.\- ]/g, "_") + ".bin";
+      download(name, p.data);
+      await new Promise((r) => setTimeout(r, 400));          // browsers drop downloads started too close together
+    }
+    say("Saved " + projects.length + " file" + (projects.length === 1 ? "" : "s") + ". Check your Downloads folder; the browser may ask to allow several downloads.", "ok");
+  }
+
+  async function deleteProject(slot) {
+    const p = projects.find((x) => x.slot === slot);
+    if (!confirm("Delete project " + (slot + 1) + " (" + p.name + ") from pack " + pack() + "? Save it first. This cannot be undone.")) return;
+    await T.withExchange(port, async () => { await T.openPack(port, pack()); await T.deleteSlot(port, pack(), slot, T.PROJECT); });
+    say("Deleted project " + (slot + 1) + " (" + p.name + ").", "ok");
+    await showProjects();
+  }
+
+  async function restoreProject() {
+    const s = +$("projSlot").value;
+    if (!(s >= 1 && s <= 32)) throw new Error("project slot must be from 1 to 32");
+    const slot = s - 1;
+    const file = $("projFile").files[0];
+    if (!file) throw new Error("choose a project file first");
+    const data = new Uint8Array(await file.arrayBuffer());
+    T.checkProject(data);                                   // refuses anything that is not a saved project, before the Tracks is touched
+    const overwrite = $("projOverwrite").checked;
+    if (!confirm("Write " + file.name + " (" + T.itemName(data) + ") into project slot " + (slot + 1) + " of pack " + pack() + "?" +
+      (overwrite ? "\nThis REPLACES the project already there and cannot be undone." : ""))) return;
+    const bar = $("bar");
+    bar.hidden = false; bar.value = 0;
+    await T.withExchange(port, () => T.uploadProject(port, pack(), slot, data, { overwrite, progress: (i, n) => { bar.value = i / n; } }));
+    bar.value = 1;
+    say("Project slot " + (slot + 1) + ": " + T.itemName(data) + " written and read back identical.", "ok");
+    $("projFile").value = "";
+    await showProjects();
+  }
+
+  // ---- whole packs: new, rename, empty ----
+  let packInfo = null;                          // [projects, patches, samples] of the open pack, from the Tracks
+  const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+
+  function setPackInfo(counts) {
+    packInfo = counts;
+    $("packContents").textContent = "This pack holds " + plural(counts[2], "sample") + ", " + plural(counts[0], "project") +
+      " and " + plural(counts[1], "synth patch").replace("patchs", "patches") + ".";
+  }
+
+  async function newPack() {
+    const name = prompt("Name for the new empty pack (up to " + (T.MAX_PACK_NAME - 3) + " characters):", "New Pack");
+    if (name === null) return;
+    if (!name.trim()) throw new Error("a pack needs a name");
+    const used = await T.withExchange(port, () => T.packNames(port));     // read fresh: the list on screen may be out of date
+    let id = 0;
+    while (id < 32 && used[id] !== undefined) id++;
+    if (id >= 32) throw new Error("all 32 pack slots are in use: empty one you do not need and use that instead");
+    if (!confirm('Create an empty pack called "' + name.trim() + '" as pack ' + id + " (slot " + (id + 1) + " on the Tracks)?")) return;
+    const label = await T.withExchange(port, () => T.createPack(port, id, name));
+    packList = await T.withExchange(port, () => T.packNames(port));
+    showHome();
+    say('Created pack ' + id + " as " + label + ". Tap Open to add samples and projects.", "ok");
+  }
+
+  async function renamePackAction() {
+    const id = pack(), name = $("packName").value.trim();
+    if (!name) throw new Error("type a name first");
+    const label = await T.withExchange(port, async () => {
+      const l = await T.renamePack(port, id, name);
+      packList = await T.packNames(port);
+      return l;
+    });
+    $("packTitle").textContent = "Pack " + id + ": " + label;
+    say("Renamed pack " + id + " to " + label + ".", "ok");
+  }
+
+  // Emptying deletes everything in the pack and leaves an empty pack in the list (no remove-from-the-list message is known).
+  // The pack keeps its name. The factory pack needs a longer phrase typed, so it cannot be done by habit.
+  async function clearPackAction() {
+    const id = pack(), label = packList[id], name = label.replace(/^\d+_/, "");
+    const counts = await T.withExchange(port, async () => { await T.openPack(port, id); return T.packCounts(port, id); });
+    setPackInfo(counts);
+    const word = /factory/i.test(label) ? "EMPTY FACTORY" : "EMPTY";
+    const typed = prompt("This permanently deletes " + plural(counts[2], "sample") + ", " + plural(counts[0], "project") + " and " +
+      plural(counts[1], "synth patch").replace("patchs", "patches") + " from pack " + id + " (" + label + "). It cannot be undone, so save what you want first." +
+      "\n\nType " + word + " to go ahead.");
+    if (typed === null) return;
+    if (typed.trim() !== word) throw new Error("not emptied: you did not type " + word);
+    const bar = $("bar");
+    bar.hidden = false; bar.value = 0;
+    const res = await T.withExchange(port, async () => {
+      const r = await T.clearPack(port, id, name, (d, n) => { bar.value = d / n; });
+      packList = await T.packNames(port);
+      return r;
+    });
+    bar.value = 1;
+    $("packTitle").textContent = "Pack " + id + ": " + res.label;
+    jobs = []; $("planTable").innerHTML = ""; $("files").value = ""; $("filesLabel").textContent = "Choose audio files";
+    await refresh();
+    say("Pack " + id + " is now empty (" + plural(res.removed, "item") + " deleted). It stays in the list as " + res.label + ".", "ok");
+  }
+
+  // ---- what the screen shows ----
+  // Called after Connect, after the pack changes and after the tab changes: it reads only what the visible tab needs.
+  async function refresh() {
+    if (!connected() || currentPack === null) return;
+    if (tab === "samples") { await showSamples(); if ($("files").files.length) await makePlan(); }
+    else await showProjects();
+  }
+
+  // Which view is on screen: the list of packs, or one pack's Samples or Projects tab.
+  function render() {
+    const inPack = currentPack !== null;
+    $("packsView").hidden = inPack;
+    $("packBar").hidden = !inPack;
+    $("tabs").hidden = !inPack;
+    $("packTools").hidden = !inPack;
+    $("samplesView").hidden = !inPack || tab !== "samples";
+    $("projectsView").hidden = !inPack || tab !== "projects";
+    $("tabSamples").classList.toggle("on", tab === "samples");
+    $("tabProjects").classList.toggle("on", tab === "projects");
+  }
+
+  function showHome() {
+    currentPack = null; jobs = []; projects = null;
+    $("planTable").innerHTML = ""; $("files").value = ""; $("filesLabel").textContent = "Choose audio files";
+    $("samples").innerHTML = ""; $("projects").innerHTML = "";
+    const ids = Object.keys(packList).map(Number).sort((a, b) => a - b);
+    drawTable("packs", ["ID", "Name"], ids.map((id) => [[id, packList[id]], id]), "Open", "open");
+    $("packsEmpty").textContent = ids.length ? "" : "No packs found.";
+    render();
+    setButtons();
+  }
+
+  async function openPack(id) {
+    currentPack = id; tab = "samples";
+    $("packTitle").textContent = "Pack " + id + ": " + packList[id];
+    $("packName").value = (packList[id] || "").replace(/^\d+_/, "");
+    $("packContents").textContent = "";
+    render();
+    await refresh();
+  }
+
+  function setTab(name) {
+    tab = name;
+    render();
+    if (connected() && currentPack !== null) run("show " + name, refresh);
+  }
+
+  const onRow = (id, fn, label) => $(id).addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-slot]");
+    if (b) run(label, () => fn(+b.dataset.slot));
+  });
+
+  $("connect").onclick = () => run("connect", connect);
+  $("back").onclick = () => { if (!busy) showHome(); };
+  $("newPack").onclick = () => run("new pack", newPack);
+  $("renamePack").onclick = () => run("rename pack", renamePackAction);
+  $("clearPack").onclick = () => run("empty pack", clearPackAction);
+  $("tabSamples").onclick = () => setTab("samples");
+  $("tabProjects").onclick = () => setTab("projects");
+  $("files").onchange = () => run("plan", makePlan);
+  for (const el of document.querySelectorAll("input[name=mode], #start")) el.onchange = () => { if ($("files").files.length && connected()) run("plan", makePlan); };
+  $("upload").onclick = () => run("upload", upload);
+  $("projSave").onclick = () => run("save projects", saveProjects);
+  $("projRestore").onclick = () => run("restore", restoreProject);
+  $("projFile").onchange = () => { $("projFileLabel").textContent = $("projFile").files.length ? $("projFile").files[0].name : "Choose a saved project file"; setButtons(); };
+  $("files").addEventListener("change", () => { const n = $("files").files.length; $("filesLabel").textContent = n ? n + " file" + (n > 1 ? "s" : "") + " chosen (tap to change)" : "Choose audio files"; });
+  onRow("packs", openPack, "open pack");
+  onRow("samples", deleteSample, "delete sample");
+  onRow("projects", deleteProject, "delete project");
+
+  say("secure context: " + window.isSecureContext + "   WebMIDI: " + !!navigator.requestMIDIAccess, "dim", true);
+  if (!navigator.requestMIDIAccess) say("This browser has no WebMIDI: use Chrome on Android or a computer.", "bad");
+  render();
   setButtons();
 })();
 

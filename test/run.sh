@@ -30,8 +30,24 @@ for label, n, pack, slot, name in (("tiny", 40, 8, 28, "28_tiny.wav"), ("three c
 koala = [(n, ts.koala_slot(n)) for n in ("A01.wav", "a1.wav", "A1_kick.wav", "B16.wav", "C02.wav", "D16.wav", "D17.wav", "E01.wav", "A00.wav", "kick.wav", "A101.wav")]
 names = [(s, f, ts.default_name(s, f)) for s, f in ((0, "kick.wav"), (27, "99_my_sound.wav"), (5, "a very long sample name here.wav"),
                                                      (63, "snare (1).wav"), (12, "no_extension_but_long_long_long"))]
+def project(name, fill):
+    d = bytearray(ts.PROJECT_SIZE)
+    d[0:4] = b"USER"
+    d[16:32] = name.ljust(16).encode()
+    for i in range(40, len(d)):
+        d[i] = (i * fill + (i >> 5)) & 0xFF
+    return bytes(d)
+
+projects = []
+for pack, slot, nm, fill in ((8, 4, "Session 1", 7), (31, 31, "Verse Idea", 13), (0, 0, "Hello Tracks", 5)):
+    d = project(nm, fill)
+    msgs, acks = ts.build_upload(pack, slot, d, ts.project_name(slot, d), ts.PROJECT)
+    prepare = bytes(ts.H + [0x03, 0x0D] + ts.sel(pack, slot, ts.PROJECT) + [0xF7])
+    projects.append(dict(pack=pack, slot=slot, data=d.hex(), name=ts.project_name(slot, d), item_name=ts.item_name(d),
+                         prepare=prepare.hex(), msgs=[m.hex() for m in msgs], acks=[a.hex() for a in acks]))
+labels = [(i, n, ts.pack_label(i, n)) for i, n in ((29, "blank"), (1, "x"), (0, "x"), (5, "a/b:c"), (5, "   "), (31, "x" * 80), (8, "Drums & Co (v2).1"))]
 with open("test/data.js", "w") as f:
-    f.write("const TEST_DATA = " + json.dumps(dict(uploads=cases, koala=koala, names=names)) + ";\n")
+    f.write("const TEST_DATA = " + json.dumps(dict(uploads=cases, koala=koala, names=names, projects=projects, labels=labels)) + ";\n")
 print("test data:", len(cases), "uploads,", sum(len(c["msgs"]) for c in cases), "messages")
 EOF
 

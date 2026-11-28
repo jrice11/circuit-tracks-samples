@@ -34,6 +34,16 @@ for (const c of TEST_DATA.uploads) {
   try { T.parseDownload(broken, c.pack, c.slot); } catch (e) { threw = true; }
   check(c.label + ": a missing chunk is refused", c.msgs.length <= 4 || threw);
 }
+for (const c of TEST_DATA.projects) {
+  const d = fromHex(c.data), label = "project pack " + c.pack + " slot " + c.slot;
+  const { msgs, acks } = T.buildUpload(c.pack, c.slot, d, T.projectName(c.slot, d), T.PROJECT);
+  check(label + ": name identical to python", T.projectName(c.slot, d) === c.name, T.projectName(c.slot, d) + " vs " + c.name);
+  check(label + ": itemName identical to python", T.itemName(d) === c.item_name, T.itemName(d) + " vs " + c.item_name);
+  check(label + ": " + c.msgs.length + " messages identical to python", msgs.length === c.msgs.length && msgs.every((m, i) => toHex(m) === c.msgs[i]));
+  check(label + ": acknowledgements identical to python", acks.every((m, i) => toHex(m) === c.acks[i]));
+  check(label + ": parseDownload gives the project back", toHex(T.parseDownload(msgs, c.pack, c.slot, T.PROJECT)) === c.data);
+  check(label + ": a sample request does not match a project's messages", T.parseDownload(msgs, c.pack, c.slot) === null);
+}
 check("parseDownload of nothing is null", T.parseDownload([], 8, 3) === null);
 for (const [name, slot] of TEST_DATA.koala) check("koalaSlot " + name, T.koalaSlot(name) === slot, T.koalaSlot(name) + " vs " + slot);
 for (const [slot, file, name] of TEST_DATA.names) check("defaultName " + slot + " " + file, T.defaultName(slot, file) === name, T.defaultName(slot, file) + " vs " + name);
@@ -74,6 +84,7 @@ const wavOf = (n, seed) => {
   dv.setUint32(40, n, true);
   return T.concat(h, pcm);
 };
+const PROJ_LEN = 160780;
 const rejects = async (fn) => { try { await fn(); return ""; } catch (e) { return e.message; } };
 
 async function simTests() {
@@ -114,6 +125,108 @@ async function simTests() {
   await T.bulkUpload(f, 8, [{ slot: 4, wav: B, name: "04_B.wav" }], {});
   await T.withExchange(f, () => T.deleteSlot(f, 8, 4));
   check("sim: deleteSlot clears the slot and its name", !f.slots.has("8:4") && !f.names.has("8:4"));
+  // ---- projects ----
+  const proj = (slot, name, fill) => {
+    const d = new Uint8Array(T.PROJECT_SIZE);
+    d.set([0x55, 0x53, 0x45, 0x52], 0);
+    d.set(Array.from(name.padEnd(16, " "), (c) => c.charCodeAt(0)), 16);
+    for (let i = 40; i < d.length; i++) d[i] = (i * fill + (i >> 5)) & 0xFF;
+    return d;
+  };
+  const P1 = proj(0, "Session 1", 7), P2 = proj(1, "Verse Idea", 13);
+  check("itemName reads a project name", T.itemName(P1) === "Session 1", T.itemName(P1));
+  check("itemName reads a patch name", T.itemName(Uint8Array.from(Array.from("Random Decay    \x02\x01", (c) => c.charCodeAt(0)))) === "Random Decay");
+  check("projectName", T.projectName(4, P2) === "04_Verse Idea.ncs", T.projectName(4, P2));
+  check("checkProject accepts a project", await rejects(() => T.checkProject(P1)) === "");
+  check("checkProject refuses a short file", /not a project/.test(await rejects(() => T.checkProject(P1.subarray(0, 1000)))));
+  check("checkProject refuses a wav", /not a project/.test(await rejects(() => T.checkProject(wavOf(PROJ_LEN, 3)))));
+  const bad = P1.slice(); bad[0] = 0x58;
+  check("checkProject refuses a wrong header", /not a project/.test(await rejects(() => T.checkProject(bad))));
+  f = new FakeTracks();
+  f.slots.set("8:4", A);                                       // a sample in the same pack and slot number
+  await T.withExchange(f, () => T.uploadProject(f, 8, 4, P1));
+  check("project stored under its own key, not the sample's", T.same(f.slots.get("3:8:4"), P1) && T.same(f.slots.get("8:4"), A));
+  check("the prepare message (03 0D) was sent before the upload", f.prepared.join() === "3:8:4", f.prepared.join());
+  check("project name stored", f.names.get("3:8:4") === "04_Session 1.ncs", f.names.get("3:8:4"));
+  check("project reads back through fetchSample", T.same(await T.withExchange(f, () => T.fetchSample(f, 8, 4, T.PROJECT)), P1));
+  check("the sample was not touched", T.same(await T.withExchange(f, () => T.fetchSample(f, 8, 4)), A));
+  msg = await rejects(() => T.withExchange(f, () => T.uploadProject(f, 8, 4, P2)));
+  check("a used project slot is refused", /already holds a project/.test(msg), msg);
+  check("the refused upload changed nothing", T.same(f.slots.get("3:8:4"), P1));
+  await T.withExchange(f, () => T.uploadProject(f, 8, 4, P2, { overwrite: true }));
+  check("overwrite replaces the project", T.same(f.slots.get("3:8:4"), P2));
+  await T.withExchange(f, () => T.uploadProject(f, 8, 9, P1));
+  const got = await T.withExchange(f, () => T.readProjects(f, 8));
+  check("readProjects lists projects in slot order with names", got.map((g) => g.slot + ":" + g.name).join() === "4:Verse Idea,9:Session 1", got.map((g) => g.slot + ":" + g.name).join());
+  check("readProjects returns the exact bytes", T.same(got[0].data, P2) && T.same(got[1].data, P1));
+  await T.withExchange(f, () => T.deleteSlot(f, 8, 4, T.PROJECT));
+  check("deleteSlot with the project type removes the project only", !f.slots.has("3:8:4") && f.slots.has("8:4") && f.slots.has("3:8:9"));
+  f.corruptStore = true;
+  msg = await rejects(() => T.withExchange(f, () => T.uploadProject(f, 8, 20, P1)));
+  check("a bad project read-back is caught", /reads back different/.test(msg), msg);
+  check("Exchange Mode left after every project operation", f.inExchange === false);
+  // ---- whole packs ----
+  for (const [id, name, label] of TEST_DATA.labels) check("packLabel identical to python for " + id + " / " + JSON.stringify(name.slice(0, 12)), T.packLabel(id, name) === label, T.packLabel(id, name) + " vs " + label);
+  check("packLabel: id minus one, two digits", T.packLabel(29, "blank") === "28_blank" && T.packLabel(1, "x") === "00_x" && T.packLabel(0, "x") === "00_x", T.packLabel(29, "blank"));
+  check("packLabel cleans odd characters and an empty name", T.packLabel(5, "a/b:c") === "04_a_b_c" && T.packLabel(5, "   ") === "04_New Pack", T.packLabel(5, "a/b:c") + " | " + T.packLabel(5, "   "));
+  check("packLabel is at most 30 characters", T.packLabel(31, "x".repeat(80)).length === 30);
+  f = new FakeTracks();
+  const packsBefore = new Map(f.packs);
+  const lab = await T.withExchange(f, () => T.createPack(f, 29, "fresh"));
+  check("createPack makes the pack in the list under its label", lab === "28_fresh" && f.packs.get(29) === "28_fresh", lab);
+  check("createPack wrote the 2-byte pack item as 00 00", T.same(f.slots.get("7:29:0"), T.bytes([0, 0])));
+  check("createPack left the other packs alone", [...packsBefore].every(([k, v]) => f.packs.get(k) === v));
+  check("Exchange Mode left after createPack", f.inExchange === false);
+  check("packCounts of a new pack is 0/0/0", (await T.withExchange(f, () => T.packCounts(f, 29))).join() === "0,0,0");
+  msg = await rejects(() => T.withExchange(f, () => T.createPack(f, 29, "again")));
+  check("createPack refuses an id that is already a pack", /already exists/.test(msg), msg);
+  check("and left that pack untouched", f.packs.get(29) === "28_fresh");
+  msg = await rejects(() => T.withExchange(f, () => T.createPack(f, 8, "clash")));
+  check("createPack refuses a pack that came with the Tracks", /already exists/.test(msg) && f.packs.get(8) === "07_New Order");
+
+  // fill pack 29 with one of everything, plus a sample in another pack that must survive
+  const PR = (() => { const d = new Uint8Array(T.PROJECT_SIZE); d.set([0x55, 0x53, 0x45, 0x52]); return d; })();
+  f.slots.set("3:29:0", PR); f.slots.set("3:29:63", PR); f.slots.set("4:29:15", T.bytes([1, 2, 3])); f.slots.set("29:5", A); f.names.set("29:5", "05_a.wav");
+  f.slots.set("8:5", A); f.names.set("8:5", "05_keep.wav"); f.slots.set("3:8:1", PR); f.slots.set("4:8:2", T.bytes([9]));
+  check("packCounts reports projects, patches, samples", (await T.withExchange(f, () => T.packCounts(f, 29))).join() === "2,1,1", (await T.withExchange(f, () => T.packCounts(f, 29))).join());
+  check("itemCrc of an occupied slot is its CRC-32", await T.withExchange(f, () => T.itemCrc(f, 29, 5, T.SAMPLE)) === T.crc32(A));
+  check("itemCrc of an empty slot is null", await T.withExchange(f, () => T.itemCrc(f, 29, 6, T.SAMPLE)) === null);
+  const logBefore = f.log.length;
+  const prog = [];
+  const res = await T.withExchange(f, () => T.clearPack(f, 29, "emptied", (d, n) => prog.push(d + "/" + n)));
+  check("clearPack deleted exactly the four items", res.removed === 4 && res.label === "28_emptied", JSON.stringify(res));
+  check("the pack is empty afterwards", (await T.withExchange(f, () => T.packCounts(f, 29))).join() === "0,0,0");
+  check("the pack is still in the list, renamed", f.packs.get(29) === "28_emptied");
+  check("the 2-byte pack item is back to 00 00", T.same(f.slots.get("7:29:0"), T.bytes([0, 0])));
+  check("other packs untouched: sample, project and patch in pack 8", f.slots.has("8:5") && f.slots.has("3:8:1") && f.slots.has("4:8:2") && f.names.get("8:5") === "05_keep.wav" && f.packs.get(8) === "07_New Order");
+  check("clearPack touched only pack 29", !f.log.slice(logBefore).some((l) => / 03 08 0[345] (?!1D)/.test(l)) && f.log.slice(logBefore).filter((l) => / 03 08 /.test(l)).length === 4, f.log.slice(logBefore).filter((l) => / 03 08 /.test(l)).join(" ; "));
+  check("progress counts up to 144", prog[0] === "1/144" && prog[prog.length - 1] === "144/144" && prog.length === 144);
+  check("Exchange Mode left after clearPack", f.inExchange === false);
+  msg = await rejects(() => T.withExchange(f, () => T.clearPack(f, 27, "x")));
+  check("clearPack refuses a pack that does not exist", /does not exist/.test(msg), msg);
+  f.slots.set("29:7", A); f.refuseDeleteOf = "29:7";
+  msg = await rejects(() => T.withExchange(f, () => T.clearPack(f, 29, "stuck")));
+  check("a delete the Tracks acknowledges but ignores is caught", /still holds|still occupied/.test(msg), msg);
+  check("Exchange Mode left after a failed clear", f.inExchange === false);
+  f.refuseDeleteOf = null;
+  // the Tracks deletes and confirms every item, yet still reports contents afterwards: the final count check must catch it
+  f.slots.set("29:9", A); f.slots.set("3:29:4", PR);
+  f.staleCounts = true;
+  msg = await rejects(() => T.withExchange(f, () => T.clearPack(f, 29, "liar")));
+  check("a pack that still reports contents after the clear is not called empty", /still holds \d+\/\d+\/\d+ projects\/patches\/samples/.test(msg), msg);
+  check("Exchange Mode left after that failure too", f.inExchange === false);
+  f.staleCounts = false; f.frozen = null;
+  // an item that vanishes from the listing but whose delete is acknowledged and ignored: eraseSlot must not report success
+  f.slots.set("29:11", A); f.refuseDeleteOf = "29:11";
+  msg = await rejects(() => T.withExchange(f, () => T.eraseSlot(f, 29, 11, T.SAMPLE)));
+  check("eraseSlot says so when an acknowledged delete left the item in place", /still holds|still occupied/.test(msg), msg);
+  f.refuseDeleteOf = null;
+  await T.withExchange(f, () => T.clearPack(f, 29, "tidy"));
+  f.slots.set("29:7", A);                                     // something for rename to leave alone
+  await T.withExchange(f, () => T.renamePack(f, 29, "renamed"));
+  check("renamePack changes only the name", f.packs.get(29) === "28_renamed" && f.slots.has("29:7") && f.packs.get(8) === "07_New Order", f.packs.get(29));
+  msg = await rejects(() => T.withExchange(f, () => T.renamePack(f, 12, "nope")));
+  check("renamePack refuses a pack that does not exist", /does not exist/.test(msg) && !f.packs.has(12), msg);
   const deaf = new FakeTracks(); deaf.send = function () {};
   check("sim: deleteSlot reports a silent Tracks", /not acknowledged/.test(await rejects(() => T.deleteSlot(deaf, 8, 4))));
 }
