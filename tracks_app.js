@@ -109,19 +109,22 @@
     say("Connected. " + Object.keys(packList).length + " packs found. Tap Open on the one you want.", "ok");
   }
 
-  // Draw a table; with actionLabel each row ends in a button carrying its slot. rows: [[cells...], slot]
+  // Draw a table; with actionLabel each row ends in a button carrying its slot.
+  // rows: [[cells...], slot, opts]; opts.cls is a class for the row, opts.noAction leaves the button off that row.
   function drawTable(id, head, rows, actionLabel, cls = "danger") {
     const t = $(id);
     t.innerHTML = "";
     if (!rows.length) return;
     const hr = t.insertRow();
     for (const h of head.concat(actionLabel ? [""] : [])) { const th = document.createElement("th"); th.textContent = h; hr.appendChild(th); }
-    for (const [cells, slot] of rows) {
+    for (const [cells, slot, opts] of rows) {
       const tr = t.insertRow();
+      if (opts && opts.cls) tr.className = opts.cls;
       for (const c of cells) tr.insertCell().textContent = c;
       if (actionLabel) {
         const td = tr.insertCell();
         td.className = "act";
+        if (opts && opts.noAction) continue;
         const b = document.createElement("button");
         b.className = "small " + cls; b.textContent = actionLabel; b.dataset.slot = slot;
         td.appendChild(b);
@@ -129,19 +132,35 @@
     }
   }
 
+  // The Tracks' own list of named samples in the open pack, {wire slot: name}. A slot missing from it is shown as free;
+  // the upload still asks the Tracks about every slot itself before it writes.
+  let sampleNames = {};
+
+  // All 64 slots: the used ones with their name and a Delete button, the free ones greyed out (unless "Show the empty slots" is off).
+  function drawSamples() {
+    const rows = [];
+    let used = 0;
+    for (let s = 0; s < 64; s++) {
+      if (sampleNames[s] !== undefined) { used++; rows.push([[s + 1, sampleNames[s]], s]); }
+      else if ($("showFree").checked) rows.push([[s + 1, "(free)"], s, { cls: "free", noAction: true }]);
+    }
+    drawTable("samples", ["Slot", "Name"], rows, "Delete");
+    $("samplesEmpty").textContent = used ? "" : "This pack has no named samples.";
+    $("samplesSummary").textContent = used + " of 64 slots used, " + (64 - used) + " free.";
+    return used;
+  }
+
   async function showSamples() {
     let counts;
-    const names = await T.withExchange(port, async () => {
+    sampleNames = await T.withExchange(port, async () => {
       await T.openPack(port, pack());
       const n = await T.slotNames(port, pack());
       counts = await T.packCounts(port, pack());
       return n;
     });
     setPackInfo(counts);
-    const slots = Object.keys(names).map(Number).sort((a, b) => a - b);
-    drawTable("samples", ["Slot", "Name"], slots.map((s) => [[s + 1, names[s]], s]), "Delete");
-    $("samplesEmpty").textContent = slots.length ? "" : "This pack has no named samples.";
-    say("Pack " + pack() + ": " + slots.length + " sample" + (slots.length === 1 ? "" : "s") + ".", "dim");
+    const used = drawSamples();
+    say("Pack " + pack() + ": " + used + " sample" + (used === 1 ? "" : "s") + ", " + (64 - used) + " free slot" + (used === 63 ? "" : "s") + ".", "dim");
   }
 
   async function deleteSample(slot) {
@@ -160,26 +179,33 @@
     const files = Array.from($("files").files);
     if (!files.length) return;
     const mode = document.querySelector("input[name=mode]:checked").value;
+    // What is in the slots now: needed to find the free slots, and to show what each planned slot would replace.
+    let names = {};
+    if (mode === "free" || connected()) {
+      names = await T.withExchange(port, async () => { await T.openPack(port, pack()); return T.slotNames(port, pack()); });
+    }
     let plan;
     if (mode === "free") {
-      const names = await T.withExchange(port, async () => { await T.openPack(port, pack()); return T.slotNames(port, pack()); });
       plan = T.planFree(files, Object.keys(names).map(Number));
     } else {
       plan = T.planBulk(files, mode === "start" ? +$("start").value - 1 : null);
     }
     const rows = [];
-    let total = 0;
+    let total = 0, replacing = 0;
     for (const p of plan) {
       const wav = await T.toTracksWav(await p.file.arrayBuffer());
       const secs = (wav.length - 44) / 2 / T.RATE;
       total += secs;
       const job = { slot: p.slot, wav, name: T.defaultName(p.slot, p.file.name) };
       jobs.push(job);
-      rows.push([[p.slot + 1, job.name, secs.toFixed(1) + " s"], p.slot]);
+      const old = names[p.slot];
+      if (old !== undefined) replacing++;
+      rows.push([[p.slot + 1, job.name, secs.toFixed(1) + " s", old !== undefined ? old : "free"], p.slot]);
     }
-    drawTable("planTable", ["Slot", "Will be called", "Length"], rows, null);
-    say(jobs.length + " sample" + (jobs.length > 1 ? "s" : "") + " planned, " + total.toFixed(1) + " s in all. Nothing sent yet: press Upload. " +
-      "The Tracks holds about 196 s in total.", "ok");
+    drawTable("planTable", ["Slot", "Will be called", "Length", "Replaces"], rows, null);
+    say(jobs.length + " sample" + (jobs.length > 1 ? "s" : "") + " planned, " + total.toFixed(1) + " s in all. " +
+      (replacing ? replacing + " would replace a sample already there (see the Replaces column; tick Replace under Options to allow it). " : "") +
+      "Nothing sent yet: press Upload. The Tracks holds about 196 s in total.", "ok");
   }
 
   async function upload() {
@@ -357,9 +383,9 @@
   }
 
   function showHome() {
-    currentPack = null; jobs = []; projects = null;
+    currentPack = null; jobs = []; projects = null; sampleNames = {};
     $("planTable").innerHTML = ""; $("files").value = ""; $("filesLabel").textContent = "Choose audio files";
-    $("samples").innerHTML = ""; $("projects").innerHTML = "";
+    $("samples").innerHTML = ""; $("projects").innerHTML = ""; $("samplesSummary").textContent = "";
     const ids = Object.keys(packList).map(Number).sort((a, b) => a - b);
     drawTable("packs", ["ID", "Name"], ids.map((id) => [[id, packList[id]], id]), "Open", "open");
     $("packsEmpty").textContent = ids.length ? "" : "No packs found.";
@@ -394,6 +420,7 @@
   $("clearPack").onclick = () => run("empty pack", clearPackAction);
   $("tabSamples").onclick = () => setTab("samples");
   $("tabProjects").onclick = () => setTab("projects");
+  $("showFree").onchange = () => { if (currentPack !== null) drawSamples(); };
   $("files").onchange = () => run("plan", makePlan);
   for (const el of document.querySelectorAll("input[name=mode], #start")) el.onchange = () => { if ($("files").files.length && connected()) run("plan", makePlan); };
   $("upload").onclick = () => run("upload", upload);

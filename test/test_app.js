@@ -69,7 +69,7 @@ function installFakeMidi(fake, asked) {
 
 const banner = () => text("banner");
 const rowButtons = (id) => Array.from(document.querySelectorAll("#" + id + " button[data-slot]"));
-const tableRows = (id) => Array.from(document.querySelectorAll("#" + id + " tr")).slice(1).map((r) => Array.from(r.cells).filter((c) => !c.querySelector("button")).map((c) => c.textContent).join("|"));
+const tableRows = (id) => Array.from(document.querySelectorAll("#" + id + " tr:not(.free)")).slice(1).map((r) => Array.from(r.cells).filter((c) => !c.querySelector("button")).map((c) => c.textContent).join("|"));
 const pick = (id, bytes, name) => { const dt = new DataTransfer(); dt.items.add(new File([bytes], name)); $(id).files = dt.files; };
 const choose = (id) => $(id).dispatchEvent(new Event("change"));
 const mode = (v) => { document.querySelector("input[name=mode][value=" + v + "]").checked = true; choose("start"); };
@@ -125,6 +125,15 @@ async function main() {
   check("the samples are listed with the numbers the Tracks shows", tableRows("samples").join(" ; ") === "1|00_existing.wav ; 2|01_second.wav", tableRows("samples").join(" ; "));
   check("every sample row has its own Delete button", rowButtons("samples").length === 2);
   check("Exchange Mode was left again", fake.inExchange === false);
+  const allRows = Array.from(document.querySelectorAll("#samples tr")).slice(1);
+  const freeRows = allRows.filter((r) => r.classList.contains("free"));
+  check("all 64 slots are listed: 2 used and 62 free", allRows.length === 64 && freeRows.length === 62, allRows.length + " rows, " + freeRows.length + " free");
+  check("a free slot says (free), has the number the Tracks shows and no Delete button", freeRows[0].cells[0].textContent === "3" && freeRows[0].cells[1].textContent === "(free)" && !freeRows[0].querySelector("button") && freeRows[freeRows.length - 1].cells[0].textContent === "64");
+  check("the summary counts used and free slots", /2 of 64 slots used, 62 free/.test(text("samplesSummary")), text("samplesSummary"));
+  $("showFree").checked = false; choose("showFree");
+  check("Show the empty slots off: only the used slots are listed", document.querySelectorAll("#samples tr").length === 3 && /2 of 64/.test(text("samplesSummary")));
+  $("showFree").checked = true; choose("showFree");
+  check("and on again: all 64 are back", document.querySelectorAll("#samples tr").length === 65);
   check("upload stays off until files are chosen", $("upload").disabled && /Choose some audio files/.test(text("uploadHint")), text("uploadHint"));
 
   // ---- choosing files plans straight away, without a separate step ----
@@ -134,7 +143,7 @@ async function main() {
   const dt = new DataTransfer(); dt.items.add(new File([wavs[1]], "snare 10.wav")); dt.items.add(new File([wavs[0]], "kick.wav")); $("files").files = dt.files;
   choose("files");
   await until(() => tableRows("planTable").length === 2, "the plan"); await idle();
-  check("the plan is in the first free slots, in name order, with lengths", tableRows("planTable").join(" ; ") === "3|02_kick.wav|1.0 s ; 4|03_snare 10.wav|0.5 s", tableRows("planTable").join(" ; "));
+  check("the plan is in the first free slots, in name order, with lengths", tableRows("planTable").join(" ; ") === "3|02_kick.wav|1.0 s|free ; 4|03_snare 10.wav|0.5 s|free", tableRows("planTable").join(" ; "));
   check("the button label shows how many files were chosen", /2 files chosen/.test(text("filesLabel")), text("filesLabel"));
   check("planning sent nothing to the Tracks", !fake.log.some((l) => / 03 0[237] /.test(l)) && fake.slots.size === 5);
   check("upload is on and says how many", !$("upload").disabled && /Ready: 2 samples/.test(text("uploadHint")), text("uploadHint"));
@@ -160,9 +169,9 @@ async function main() {
   mode("koala");
   pick("files", koalaWav(0.2, 300), "C01.wav"); choose("files");
   await until(() => tableRows("planTable").length === 1, "the koala plan"); await idle();
-  check("Koala names pick the slot", tableRows("planTable").join() === "33|32_C01.wav|0.2 s", tableRows("planTable").join());
+  check("Koala names pick the slot", tableRows("planTable").join() === "33|32_C01.wav|0.2 s|free", tableRows("planTable").join());
   pick("files", koalaWav(0.2, 300), "A01.wav"); choose("files");
-  await until(() => tableRows("planTable").join() === "1|00_A01.wav|0.2 s", "the A01 plan"); await idle();
+  await until(() => tableRows("planTable").join() === "1|00_A01.wav|0.2 s|00_existing.wav", "the A01 plan"); await idle();
   $("upload").click();
   await until(() => /already in use: 1/.test(banner()), "the refusal"); await idle();
   check("a used slot is refused and nothing is written", /already in use: 1/.test(banner()) && fake.slots.get("8:0").length === 144);

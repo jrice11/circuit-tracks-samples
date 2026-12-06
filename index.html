@@ -28,6 +28,7 @@
   th, td { border-bottom: 1px solid #333; padding: 6px 4px; text-align: left; vertical-align: middle; word-break: break-word; }
   th:first-child, td:first-child { white-space: nowrap; width: 3.2em; }
   td.act { text-align: right; white-space: nowrap; }
+  tr.free td { color: #777; }
   .tabs { display: flex; gap: 6px; margin-top: 6px; }
   .tab { flex: 1; border-radius: 8px 8px 0 0; }
   .tab.on { background: #eee; color: #111; border-color: #eee; }
@@ -77,11 +78,14 @@
   <section id="samplesView" hidden>
     <h2>Samples in this pack</h2>
     <p id="samplesEmpty" class="dim">Press Connect to begin.</p>
+    <p id="samplesSummary" class="dim"></p>
+    <label class="note"><input type="checkbox" id="showFree" checked> Show the empty slots too</label>
     <table id="samples"></table>
 
     <h2>Add samples</h2>
     <p class="dim">Choose any audio files. They are converted here to what the Tracks stores (16-bit, mono, 48 kHz) and
-    planned into the first free slots in file-name order. Nothing is sent until you press Upload.</p>
+    planned into the first free slots in file-name order. The <b>Replaces</b> column shows what is in each planned slot now
+    ("free" if nothing). Nothing is sent until you press Upload.</p>
     <label class="btn" id="filesLabel" for="files">Choose audio files</label>
     <input type="file" id="files" multiple hidden accept="audio/*,.wav,.flac,.mp3,.ogg,.aif,.aiff">
     <table id="planTable"></table>
